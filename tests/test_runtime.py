@@ -10,17 +10,24 @@ import httpx
 import pytest
 
 from subnet.gateway import create_gateway_app
-from subnet.mercari import MOCK_ANCHOR_TIMESTAMP, MercariClient
+from subnet.mercari import MOCK_ANCHOR_TIMESTAMP, MercariClient, build_mercari_url
 from subnet.miner import MinerMode, create_app
-from subnet.protocol import ItemCondition, ResaleIntelligenceSynapse
+from subnet.protocol import (
+    ItemCondition,
+    ListingStatus,
+    MercariListing,
+    ResaleIntelligenceSynapse,
+)
 from subnet.rescore import audit_log_file, main as rescore_main
 from subnet.validator import (
     MinerTarget,
     append_jsonl_record,
     detect_duplicate_submissions,
     discover_miners_from_metagraph,
+    parse_args,
     query_miner,
     run_validation_round,
+    run_validator,
     submit_weights_onchain,
 )
 
@@ -146,11 +153,17 @@ async def test_per_miner_anti_copycat_challenges_and_rescore(tmp_path: Path) -> 
 
     assert record["round_seed"] == 42
     brands = [m["request_synapse"]["query_brand"] for m in record["miners"]]
-    masked_titles = [
-        m["request_synapse"]["masked_sold_item"]["title"] for m in record["miners"]
+    masked_items = [m["request_synapse"]["masked_sold_item"] for m in record["miners"]]
+    for miner_entry, ms in zip(record["miners"], masked_items):
+        assert ms["title"] is None
+        assert ms["listed_timestamp"] is None
+        assert isinstance(miner_entry["spot_check_seed"], int)
+
+    miner_tuples = [
+        (ms["brand"], ms["category"], ms["condition"], ms["size"]) for ms in masked_items
     ]
     assert len(set(brands)) == 4
-    assert len(set(masked_titles)) == 4
+    assert len(set(miner_tuples)) == 4
 
     scores = [m["scoring_result"]["score"] for m in record["miners"]]
     honest_score, weak_score, random_score, liar_score = scores
@@ -159,10 +172,18 @@ async def test_per_miner_anti_copycat_challenges_and_rescore(tmp_path: Path) -> 
     assert liar_score == 0.0
 
     # Pinned brand still assigns distinct masked_sold_items across miners when multiple exist
-    pinned_titles = [
-        m["request_synapse"]["masked_sold_item"]["title"] for m in pinned_record["miners"]
+    pinned_masked = [m["request_synapse"]["masked_sold_item"] for m in pinned_record["miners"]]
+    for miner_entry, ms in zip(pinned_record["miners"], pinned_masked):
+        assert ms["title"] is None
+        assert ms["listed_timestamp"] is None
+        assert isinstance(miner_entry["spot_check_seed"], int)
+
+    pinned_tuples = [
+        (ms["brand"], ms["category"], ms["condition"], ms["size"]) for ms in pinned_masked
     ]
-    assert len(set(pinned_titles[:2])) == 2
+    pinned_prices = [m["actual_sold_price_jpy"] for m in pinned_record["miners"]]
+    assert len(set(pinned_tuples[:2])) == 2
+    assert len(set(pinned_prices[:2])) == 2
 
     log_path = tmp_path / "validator-anticopycat.jsonl"
     append_jsonl_record(log_path, record)
@@ -568,3 +589,71 @@ def test_discover_miners_from_metagraph_and_submit_weights(
     assert called_intent.uids == [1, 4]
     assert called_intent.weights == [0.7, 0.3]
     assert called_kwargs["wallet"] is mock_wallet
+
+
+@pytest.mark.asyncio
+async def test_run_validator_rejects_onchain_without_live(tmp_path: Path) -> None:
+    """Passing --onchain without --live refuses to publish weights from offline data."""
+    for argv in (
+        ["--onchain", "--once", "--log-dir", str(tmp_path)],
+        ["--onchain", "--offline", "--once", "--log-dir", str(tmp_path)],
+    ):
+        args = parse_args(argv)
+        with pytest.raises(ValueError, match="offline mode"):
+            await run_validator(args)
+
+
+@pytest.mark.asyncio
+async def test_live_validation_round_refuses_mock_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live validation round raises RuntimeError when search yields no SOLD items."""
+    on_sale_only = [
+        MercariListing(
+            item_id="m70000000001",
+            url=build_mercari_url("m70000000001"),
+            title="COMME des GARCONS Live On Sale Item",
+            brand="Comme des Garcons",
+            category="Outerwear",
+            condition=ItemCondition.GOOD,
+            price_jpy=25000,
+            status=ListingStatus.ON_SALE,
+            created_timestamp=MOCK_ANCHOR_TIMESTAMP - 600,
+        )
+    ]
+
+    async def _search_with_status(
+        brand: str,
+        category: str | None = None,
+        limit: int = 10,
+        status: ListingStatus | None = None,
+    ) -> list[MercariListing]:
+        return [] if status == ListingStatus.SOLD else on_sale_only
+
+    async def _search_without_status(
+        brand: str,
+        category: str | None = None,
+        limit: int = 10,
+    ) -> list[MercariListing]:
+        return on_sale_only
+
+    def _forbid_mock_fallback(*args: object, **kwargs: object) -> list[MercariListing]:
+        raise AssertionError("get_mock_sold_listings must not be called in --live mode")
+
+    async with (
+        MercariClient(offline_mode=False) as mercari_client,
+        httpx.AsyncClient() as http_client,
+    ):
+        monkeypatch.setattr(mercari_client, "get_mock_sold_listings", _forbid_mock_fallback)
+
+        for search_fn in (_search_with_status, _search_without_status):
+            monkeypatch.setattr(mercari_client, "search", search_fn)
+            with pytest.raises(RuntimeError, match="refusing to fall back to mock catalog"):
+                await run_validation_round(
+                    round_id=0,
+                    miner_urls=["http://127.0.0.1:8001"],
+                    mercari_client=mercari_client,
+                    http_client=http_client,
+                    brand="Comme des Garcons",
+                    offline_mode=False,
+                )

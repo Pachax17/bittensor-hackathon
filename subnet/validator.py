@@ -6,6 +6,7 @@ import argparse
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import inspect
 import json
 from pathlib import Path
 import random
@@ -107,6 +108,49 @@ def detect_duplicate_submissions(miner_entries: list[dict[str, Any]]) -> set[int
     return flagged
 
 
+def _strict_masked_sold_listing(target: Any) -> Any:
+    """Build a Task 2 MaskedSoldListing with title, description, and timestamp stripped."""
+    return to_masked_sold_listing(target).model_copy(
+        update={"title": None, "description": None, "listed_timestamp": None}
+    )
+
+
+async def _fetch_sold_candidates(
+    mercari_client: MercariClient,
+    brand: str,
+    category: Optional[str],
+    offline_mode: bool,
+) -> list[Any]:
+    """Fetch sold listings for Task 2 without falling back to mock in live mode."""
+    if offline_mode:
+        candidates = list(mercari_client.get_mock_sold_listings(brand=brand))
+        if not candidates:
+            candidates = list(mercari_client.get_mock_sold_listings(brand=None))
+        return candidates
+
+    search_params = inspect.signature(mercari_client.search).parameters
+    if "status" in search_params:
+        live_results = await mercari_client.search(
+            brand=brand,
+            category=category,
+            limit=20,
+            status=ListingStatus.SOLD,
+        )
+    else:
+        live_results = await mercari_client.search(
+            brand=brand,
+            category=category,
+            limit=20,
+        )
+    candidates = [item for item in live_results if item.status == ListingStatus.SOLD]
+    if not candidates:
+        raise RuntimeError(
+            f"Live Mercari search returned no sold listings for brand '{brand}'; "
+            "refusing to fall back to mock catalog in --live mode."
+        )
+    return candidates
+
+
 async def build_challenge_synapse(
     client: MercariClient,
     brand: str,
@@ -119,16 +163,12 @@ async def build_challenge_synapse(
     """Construct a deterministic challenge synapse and private actual_sold_price_jpy."""
     ref_ts = MOCK_ANCHOR_TIMESTAMP if offline_mode else int(time.time())
 
-    sold_candidates = []
-    if offline_mode:
-        sold_candidates = list(client.get_mock_sold_listings(brand=brand))
-        if not sold_candidates:
-            sold_candidates = list(client.get_mock_sold_listings(brand=None))
-    else:
-        live_results = await client.search(brand=brand, category=category, limit=20)
-        sold_candidates = [item for item in live_results if item.status == ListingStatus.SOLD]
-        if not sold_candidates:
-            sold_candidates = list(client.get_mock_sold_listings(brand=brand))
+    sold_candidates = await _fetch_sold_candidates(
+        mercari_client=client,
+        brand=brand,
+        category=category,
+        offline_mode=offline_mode,
+    )
 
     masked_item = None
     actual_sold_price_jpy: Optional[int] = None
@@ -137,7 +177,7 @@ async def build_challenge_synapse(
             sold_candidates = list(sold_candidates)
             rng.shuffle(sold_candidates)
         target = sold_candidates[sold_index % len(sold_candidates)]
-        masked_item = to_masked_sold_listing(target)
+        masked_item = _strict_masked_sold_listing(target)
         actual_sold_price_jpy = target.price_jpy
 
     synapse = ResaleIntelligenceSynapse(
@@ -206,10 +246,17 @@ async def spot_check_listings(
     synapse: ResaleIntelligenceSynapse,
     cache: dict[str, SpotCheckResult],
     sample_size: int = 3,
+    rng: Optional[random.Random] = None,
 ) -> dict[str, SpotCheckResult]:
-    """Spot-check up to sample_size Task 1 listings from a miner response."""
+    """Spot-check up to sample_size Task 1 listings sampled without replacement."""
+    k = min(max(0, sample_size), len(synapse.listings))
+    sampled = (
+        rng.sample(synapse.listings, k)
+        if (rng is not None and len(synapse.listings) > k)
+        else synapse.listings[:k]
+    )
     results: dict[str, SpotCheckResult] = {}
-    for listing in synapse.listings[:sample_size]:
+    for listing in sampled:
         if listing.item_id in cache:
             results[listing.item_id] = cache[listing.item_id]
             continue
@@ -299,15 +346,12 @@ async def run_validation_round(
     sold_pools: dict[str, list[Any]] = {}
     brand_offsets: dict[str, int] = {}
     for b in dict.fromkeys(miner_brands):
-        if offline_mode:
-            candidates = list(mercari_client.get_mock_sold_listings(brand=b))
-            if not candidates:
-                candidates = list(mercari_client.get_mock_sold_listings(brand=None))
-        else:
-            live_results = await mercari_client.search(brand=b, category=category, limit=20)
-            candidates = [item for item in live_results if item.status == ListingStatus.SOLD]
-            if not candidates:
-                candidates = list(mercari_client.get_mock_sold_listings(brand=b))
+        candidates = await _fetch_sold_candidates(
+            mercari_client=mercari_client,
+            brand=b,
+            category=category,
+            offline_mode=offline_mode,
+        )
         rng.shuffle(candidates)
         sold_pools[b] = candidates
         brand_offsets[b] = 0
@@ -329,8 +373,10 @@ async def run_validation_round(
             pool_idx = brand_offsets[miner_brand]
             brand_offsets[miner_brand] = pool_idx + 1
             target = candidates[pool_idx % len(candidates)]
-            masked_item = to_masked_sold_listing(target)
+            masked_item = _strict_masked_sold_listing(target)
             actual_sold_price_jpy = target.price_jpy
+
+        spot_check_seed = rng.randrange(0, 2**63)
 
         request_synapse = ResaleIntelligenceSynapse(
             query_brand=miner_brand,
@@ -365,6 +411,7 @@ async def run_validation_round(
                 synapse=response_synapse,
                 cache=spot_cache,
                 sample_size=spot_check_sample_size,
+                rng=random.Random(spot_check_seed),
             )
             scoring_result = score_response(
                 synapse=response_synapse,
@@ -385,6 +432,7 @@ async def run_validation_round(
                 "request_synapse": request_synapse.model_dump(mode="json"),
                 "reference_timestamp": request_synapse.reference_timestamp,
                 "actual_sold_price_jpy": actual_sold_price_jpy,
+                "spot_check_seed": spot_check_seed,
                 "response_synapse": serialized_response,
                 "spot_checks": {
                     k: v.model_dump(mode="json") for k, v in miner_spot_checks.items()
@@ -444,6 +492,11 @@ def append_jsonl_record(log_path: Path, record: dict[str, Any]) -> None:
 async def run_validator(args: argparse.Namespace) -> Path:
     """Run the validator loop (single round or continuous) and return log file path."""
     offline_mode = not args.live
+    if args.onchain and offline_mode:
+        raise ValueError(
+            "Refusing to run --onchain in offline mode; "
+            "pass --live to publish weights from real Mercari data."
+        )
     log_dir = Path(args.log_dir)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     log_path = log_dir / f"validator-{stamp}.jsonl"
