@@ -1,0 +1,11 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+_reference/
+logs/
+*.jsonl
+.agents/
+GEMINI.md
+STATUS.md
+GUIDE_COMPREHNESION.md

@@ -1,0 +1,29 @@
+[tool.poetry]
+name = "mekke-subnet"
+version = "0.1.0"
+description = "Mekke Resale Intelligence Bittensor Subnet (Option B: Verified Collection + Fair-Price Oracle)"
+authors = ["Mekke.co <team@mekke.co>"]
+readme = "README.md"
+packages = [{ include = "subnet" }]
+
+[tool.poetry.dependencies]
+python = ">=3.10,<3.13"
+bittensor = ">=8.0.0"
+httpx = ">=0.27.0"
+pydantic = ">=2.7.0,<3.0.0"
+fastapi = ">=0.111.0"
+uvicorn = { version = ">=0.30.0", extras = ["standard"] }
+mercapi = ">=0.3.0"
+
+[tool.poetry.group.dev.dependencies]
+pytest = ">=8.0.0"
+pytest-asyncio = ">=0.23.0"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+
+[build-system]
+requires = ["poetry-core>=1.0.0"]
+build-backend = "poetry.core.masonry.api"
