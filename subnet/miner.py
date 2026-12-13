@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import asynccontextmanager
 from enum import Enum
+import math
 import statistics
 from typing import Any, AsyncIterator, Optional
 
@@ -13,13 +14,26 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import ValidationError
 import uvicorn
 
-from subnet.mercari import MOCK_ANCHOR_TIMESTAMP, MOCK_CATALOG, MercariClient, build_mercari_url
+import subnet.mercari as _mercari_mod
+from subnet.mercari import (
+    MOCK_ANCHOR_TIMESTAMP,
+    MOCK_CATALOG,
+    MercariClient,
+    build_mercari_url,
+    parse_item_id,
+)
 from subnet.protocol import (
     ItemCondition,
     ListingStatus,
     MaskedSoldListing,
     MercariListing,
     ResaleIntelligenceSynapse,
+)
+from subnet.scoring import (
+    is_generic_unknown_brand,
+    matches_brand,
+    normalize_brand_text,
+    resolve_brand_key,
 )
 
 
@@ -31,6 +45,10 @@ class MinerMode(str, Enum):
     RANDOM = "random"
     LIAR = "liar"
 
+
+_ON_SALE_ASKING_DISCOUNT = 0.88
+_SOLD_WEIGHT = 3.0
+_ON_SALE_WEIGHT = 1.0
 
 _CONDITION_MULTIPLIER: dict[ItemCondition, float] = {
     ItemCondition.NEW: 1.25,
@@ -50,35 +68,323 @@ _BRAND_BASE_PRICE_JPY: dict[str, int] = {
     "issey miyake": 32000,
 }
 
+_CANONICAL_CATEGORY_KEYS = frozenset(
+    {
+        "outerwear",
+        "tops",
+        "shirts",
+        "knitwear",
+        "bottoms",
+        "footwear",
+        "bags",
+        "accessories",
+        "other",
+    }
+)
+
+_CATEGORY_PRICE_SCALE: dict[str, float] = {
+    "outerwear": 1.45,
+    "footwear": 1.20,
+    "knitwear": 0.95,
+    "bottoms": 0.95,
+    "bags": 0.90,
+    "shirts": 0.70,
+    "tops": 0.55,
+    "accessories": 0.45,
+    "other": 1.00,
+}
+
+_RELATED_CATEGORIES: dict[str, frozenset[str]] = {
+    "outerwear": frozenset({"knitwear", "shirts"}),
+    "tops": frozenset({"shirts", "knitwear"}),
+    "shirts": frozenset({"tops", "knitwear"}),
+    "knitwear": frozenset({"tops", "shirts", "outerwear"}),
+    "bottoms": frozenset({"outerwear"}),
+    "footwear": frozenset(),
+    "bags": frozenset({"accessories"}),
+    "accessories": frozenset({"bags"}),
+}
+
+# Ordered rules so specific sub-types (e.g. "Tシャツ", "カーディガン", "シャツ") match before generic "トップス".
+_CATEGORY_KEYWORD_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("tops", ("tシャツ", "t shirt", "tee", "ティーシャツ", "カットソー", "パーカー", "スウェット", "hoodie", "sweatshirt", "ロンt")),
+    ("knitwear", ("knitwear", "knit", "sweater", "cardigan", "ニット", "セーター", "カーディガン")),
+    ("shirts", ("shirts", "shirt", "blouse", "シャツ", "ブラウス")),
+    ("outerwear", ("outerwear", "jacket", "coat", "blouson", "parka", "vest", "ジャケット", "アウター", "コート", "ブルゾン", "ダウン")),
+    ("bottoms", ("bottoms", "pants", "trousers", "denim", "jeans", "shorts", "skirt", "slacks", "パンツ", "ボトムス", "デニム", "ジーンズ", "スラックス", "ショーツ", "スカート")),
+    ("footwear", ("footwear", "shoes", "sneaker", "boot", "sandal", "loafer", "靴", "シューズ", "スニーカー", "ブーツ", "サンダル", "ローファー", "革靴")),
+    ("bags", ("bags", "bag", "tote", "backpack", "pouch", "バッグ", "鞄", "カバン", "トート", "リュック", "バックパック", "ショルダー")),
+    ("accessories", ("accessories", "accessory", "cap", "hat", "beanie", "belt", "wallet", "ring", "necklace", "scarf", "stole", "glasses", "sunglass", "アクセサリー", "小物", "帽子", "キャップ", "ハット", "ベルト", "財布", "ウォレット", "リング", "ネックレス", "マフラー", "ストール", "サングラス")),
+    ("tops", ("tops", "トップス", "ポロシャツ")),
+)
+
+_FASHION_FEATURE_KEYWORDS: tuple[str, ...] = (
+    "hommeplus",
+    "play",
+    "pourhomme",
+    "hommeplisse",
+    "mohair",
+    "モヘア",
+    "track",
+    "トラック",
+    "denim",
+    "デニム",
+    "wool",
+    "ウール",
+    "gabardine",
+    "ギャバジン",
+    "leather",
+    "レザー",
+    "down",
+    "ダウン",
+    "coat",
+    "コート",
+    "jacket",
+    "ジャケット",
+    "cardigan",
+    "カーディガン",
+    "hoodie",
+    "パーカー",
+    "sweat",
+    "スウェット",
+    "pleats",
+    "プリーツ",
+    "stripe",
+    "ストライプ",
+    "bandana",
+    "バンダナ",
+    "velour",
+    "ベロア",
+    "kimono",
+    "bone",
+    "ボーン",
+    "縮絨",
+    "テーラード",
+    "ワイドパンツ",
+)
+
+
+def _classify_category_text(text: Optional[str]) -> str:
+    if not text:
+        return "other"
+    norm = normalize_brand_text(text)
+    if not norm:
+        return "other"
+    if norm in _CANONICAL_CATEGORY_KEYS:
+        return norm
+    compact = norm.replace(" ", "")
+    for canonical_cat, keywords in _CATEGORY_KEYWORD_RULES:
+        for kw in keywords:
+            if kw in norm or kw.replace(" ", "") in compact:
+                return canonical_cat
+    return "other"
+
+
+def _normalize_category(category: Optional[str], title: Optional[str] = None) -> str:
+    """Normalize category to canonical lowercase key, falling back to title inference if Other."""
+    cat = _classify_category_text(category)
+    if cat == "other" and title:
+        return _classify_category_text(title)
+    return cat
+
+
+def _extract_feature_tokens(text: Optional[str], brand_key: str) -> set[str]:
+    """Extract informative title tokens/keywords safely (handles None/empty titles)."""
+    if not text:
+        return set()
+    norm = normalize_brand_text(text)
+    if not norm:
+        return set()
+    brand_tokens = set(brand_key.split()) if brand_key else set()
+    tokens = {tok for tok in norm.split() if len(tok) >= 2 and tok not in brand_tokens}
+    compact = norm.replace(" ", "")
+    for kw in _FASHION_FEATURE_KEYWORDS:
+        if kw in compact:
+            tokens.add(kw)
+    return tokens
+
+
+_NOISE_TITLE_KEYWORDS: tuple[str, ...] = (
+    "紙袋",
+    "ショッパー",
+    "ショップ袋",
+    "まとめ売り",
+    "空箱",
+    "空き箱",
+)
+
+
+def _is_noise_title(title: str, query_brand: str) -> bool:
+    """Detect non-item/bundle/spam Mercari titles, delegating to mercari.is_noise_listing if present."""
+    mercari_noise_fn = getattr(_mercari_mod, "is_noise_listing", None)
+    if callable(mercari_noise_fn) and mercari_noise_fn(title, query_brand):
+        return True
+    return any(kw in title for kw in _NOISE_TITLE_KEYWORDS)
+
+
+def _is_clean_on_brand(
+    item: MercariListing,
+    query_brand: str,
+    allow_noise: bool = False,
+) -> bool:
+    """Ensure listing is valid and genuinely on-brand so honest miner avoids off_topic_listing."""
+    if item.price_jpy <= 0 or parse_item_id(item.url) != item.item_id:
+        return False
+    cleaned_query = query_brand.strip()
+    if not allow_noise and _is_noise_title(item.title, cleaned_query):
+        return False
+    if not cleaned_query:
+        return True
+    if not matches_brand(cleaned_query, item.brand, item.title):
+        return False
+    # If item.brand explicitly declares a different non-generic brand, reject search-spam titles.
+    if not is_generic_unknown_brand(item.brand) and not matches_brand(cleaned_query, item.brand, ""):
+        return False
+    # If item.brand is unknown and title uses "検索用" spam tags, require brand mention before "検索用".
+    if is_generic_unknown_brand(item.brand) and "検索用" in item.title:
+        prefix = item.title.split("検索用", 1)[0]
+        if not matches_brand(cleaned_query, "", prefix):
+            return False
+    return True
+
+
+def _filter_clean_listings(listings: list[MercariListing], query_brand: str) -> list[MercariListing]:
+    """Filter to unique, valid, clean on-brand listings preserving order."""
+    cleaned: list[MercariListing] = []
+    seen_ids: set[str] = set()
+    for item in listings:
+        if item.item_id in seen_ids:
+            continue
+        if _is_clean_on_brand(item, query_brand):
+            seen_ids.add(item.item_id)
+            cleaned.append(item)
+    return cleaned
+
+
+def _weighted_median(pairs: list[tuple[float, float]]) -> float:
+    """Compute weighted median over (value, weight) pairs."""
+    sorted_pairs = sorted(pairs, key=lambda x: x[0])
+    total_weight = sum(w for _, w in sorted_pairs)
+    if total_weight <= 0:
+        return statistics.median(p for p, _ in sorted_pairs)
+    half = total_weight / 2.0
+    cumulative = 0.0
+    for idx, (price, weight) in enumerate(sorted_pairs):
+        cumulative += weight
+        if cumulative > half:
+            return price
+        if math.isclose(cumulative, half, rel_tol=1e-9, abs_tol=1e-9):
+            if idx + 1 < len(sorted_pairs):
+                return (price + sorted_pairs[idx + 1][0]) / 2.0
+            return price
+    return sorted_pairs[-1][0]
+
 
 def estimate_fair_price_jpy(
     masked: MaskedSoldListing,
     comparables: list[MercariListing],
 ) -> tuple[int, str]:
-    """Estimate fair sold price in JPY from comparables and condition heuristic."""
-    brand_key = masked.brand.strip().lower()
-    cat_key = masked.category.strip().lower()
+    """Estimate fair sold price in JPY from weighted comparables and condition adjustment."""
+    brand_key = resolve_brand_key(masked.brand)
+    target_cat = _normalize_category(masked.category, masked.title)
+    target_cond_mult = _CONDITION_MULTIPLIER.get(masked.condition, 1.0)
+    masked_tokens = _extract_feature_tokens(masked.title, brand_key)
+    masked_size = masked.size.strip().lower() if masked.size else ""
+    allow_noise = bool(masked.title and any(kw in masked.title for kw in _NOISE_TITLE_KEYWORDS))
 
-    cat_matches = [
-        item
-        for item in comparables
-        if brand_key in item.brand.lower() and cat_key in item.category.lower()
-    ]
-    brand_matches = [item for item in comparables if brand_key in item.brand.lower()]
-
-    if cat_matches:
-        base_price = statistics.median(item.price_jpy for item in cat_matches)
-        method = "category_comparables_median"
-    elif brand_matches:
-        base_price = statistics.median(item.price_jpy for item in brand_matches)
-        method = "brand_comparables_median"
+    if masked.brand.strip():
+        brand_comps = [
+            item
+            for item in comparables
+            if item.price_jpy > 0 and _is_clean_on_brand(item, masked.brand, allow_noise=allow_noise)
+        ]
     else:
-        base_price = float(_BRAND_BASE_PRICE_JPY.get(brand_key, 25000))
-        method = "brand_prior_fallback"
+        brand_comps = [
+            item
+            for item in comparables
+            if item.price_jpy > 0 and (allow_noise or not _is_noise_title(item.title, ""))
+        ]
 
-    # Adjust slightly by condition relative to GOOD (1.0)
-    cond_factor = _CONDITION_MULTIPLIER.get(masked.condition, 1.0)
-    estimated = max(500, int(round(base_price * cond_factor)))
+    if not brand_comps:
+        base_prior = float(_BRAND_BASE_PRICE_JPY.get(brand_key, 25000))
+        cat_scale = _CATEGORY_PRICE_SCALE.get(target_cat, 1.0)
+        estimated = max(500, int(round(base_prior * cat_scale * target_cond_mult)))
+        return estimated, "brand_prior_fallback"
+
+    cat_comps = (
+        [
+            item
+            for item in brand_comps
+            if _normalize_category(item.category, item.title) == target_cat
+        ]
+        if target_cat != "other"
+        else []
+    )
+    use_category_pool = bool(cat_comps)
+    pool = cat_comps if use_category_pool else brand_comps
+    method = "weighted_category_comparables" if use_category_pool else "weighted_brand_comparables"
+
+    related_cats = _RELATED_CATEGORIES.get(target_cat, frozenset())
+    target_cat_scale = _CATEGORY_PRICE_SCALE.get(target_cat, 1.0)
+
+    weighted_baselines: list[tuple[float, float]] = []
+    for item in pool:
+        if item.status == ListingStatus.SOLD:
+            adj_price = float(item.price_jpy)
+            w_status = _SOLD_WEIGHT
+        else:
+            adj_price = float(item.price_jpy) * _ON_SALE_ASKING_DISCOUNT
+            w_status = _ON_SALE_WEIGHT
+
+        comp_cond_mult = _CONDITION_MULTIPLIER.get(item.condition, 1.0)
+        baseline_price = adj_price / comp_cond_mult
+
+        w_cat = 1.0
+        if not use_category_pool and target_cat != "other":
+            comp_cat = _normalize_category(item.category, item.title)
+            comp_cat_scale = _CATEGORY_PRICE_SCALE.get(comp_cat, 1.0)
+            if comp_cat != "other" and comp_cat_scale > 0:
+                scale_ratio = min(2.2, max(0.45, target_cat_scale / comp_cat_scale))
+                baseline_price *= scale_ratio
+            if comp_cat in related_cats:
+                w_cat = 1.5
+            elif comp_cat == "other":
+                w_cat = 0.9
+            else:
+                w_cat = 0.75
+
+        w_cond_known = 1.0 if item.condition != ItemCondition.UNKNOWN else 0.85
+
+        w_title = 1.0
+        if masked_tokens:
+            comp_tokens = _extract_feature_tokens(item.title, brand_key)
+            if comp_tokens:
+                shared = masked_tokens & comp_tokens
+                if shared:
+                    overlap = len(shared) / len(masked_tokens)
+                    w_title = 1.0 + min(1.0, overlap * 1.2)
+
+        w_size = 1.0
+        if masked_size and item.size and item.size.strip().lower() == masked_size:
+            w_size = 1.15
+
+        weight = w_status * w_cat * w_cond_known * w_title * w_size
+        weighted_baselines.append((baseline_price, weight))
+
+    med_baseline = _weighted_median(weighted_baselines)
+    active = weighted_baselines
+    if len(weighted_baselines) >= 3 and med_baseline > 0:
+        filtered = [
+            (p, w)
+            for p, w in weighted_baselines
+            if 0.35 * med_baseline <= p <= 2.5 * med_baseline
+        ]
+        if len(filtered) >= 2:
+            active = filtered
+
+    total_w = sum(w for _, w in active)
+    good_baseline = sum(p * w for p, w in active) / total_w if total_w > 0 else med_baseline
+    estimated = max(500, int(round(good_baseline * target_cond_mult)))
     return estimated, method
 
 
@@ -86,18 +392,57 @@ async def _collect_for_honest(
     synapse: ResaleIntelligenceSynapse,
     client: MercariClient,
 ) -> list[MercariListing]:
-    listings = await client.search(
+    fetch_limit = min(50, max(synapse.max_results * 2, synapse.max_results + 5))
+    raw_listings = await client.search(
         brand=synapse.query_brand,
         category=synapse.query_category,
-        limit=synapse.max_results,
+        limit=fetch_limit,
     )
+    listings = _filter_clean_listings(raw_listings, synapse.query_brand)
     if not listings and synapse.query_category:
-        listings = await client.search(
+        raw_fallback = await client.search(
             brand=synapse.query_brand,
             category=None,
-            limit=synapse.max_results,
+            limit=fetch_limit,
         )
+        listings = _filter_clean_listings(raw_fallback, synapse.query_brand)
     return listings[: synapse.max_results]
+
+
+async def _collect_comparables_for_honest(
+    masked: MaskedSoldListing,
+    client: MercariClient,
+    fallback_listings: list[MercariListing],
+) -> list[MercariListing]:
+    """Gather clean on-brand comparables, prioritizing exact category matches."""
+    target_cat = _normalize_category(masked.category, masked.title)
+    cat_comps: list[MercariListing] = []
+    if masked.category and target_cat != "other":
+        raw_cat = await client.search(
+            brand=masked.brand,
+            category=masked.category,
+            limit=20,
+        )
+        cat_comps = _filter_clean_listings(raw_cat, masked.brand)
+
+    merged: list[MercariListing] = list(cat_comps)
+    seen_ids = {item.item_id for item in merged}
+
+    if len(cat_comps) < 6:
+        raw_brand = await client.search(
+            brand=masked.brand,
+            category=None,
+            limit=20,
+        )
+        for item in _filter_clean_listings(raw_brand, masked.brand):
+            if item.item_id not in seen_ids:
+                seen_ids.add(item.item_id)
+                merged.append(item)
+
+    if not merged and fallback_listings:
+        merged = _filter_clean_listings(fallback_listings, masked.brand)
+
+    return merged
 
 
 async def _collect_for_weak(
@@ -118,9 +463,11 @@ async def _collect_for_random(
     synapse: ResaleIntelligenceSynapse,
     client: MercariClient,
 ) -> list[MercariListing]:
-    target_brand = synapse.query_brand.strip().lower()
+    target_brand = synapse.query_brand.strip()
     off_topic = [
-        item for item in MOCK_CATALOG if target_brand and target_brand not in item.brand.lower()
+        item
+        for item in MOCK_CATALOG
+        if target_brand and not matches_brand(target_brand, item.brand, item.title)
     ]
     if off_topic:
         return off_topic[: min(3, synapse.max_results)]
@@ -172,13 +519,11 @@ async def handle_query(
         listings = await _collect_for_honest(synapse, client)
         response.listings = listings
         if synapse.masked_sold_item is not None:
-            comparables = await client.search(
-                brand=synapse.masked_sold_item.brand,
-                category=None,
-                limit=20,
+            comparables = await _collect_comparables_for_honest(
+                synapse.masked_sold_item,
+                client,
+                fallback_listings=listings,
             )
-            if not comparables:
-                comparables = listings
             price, _ = estimate_fair_price_jpy(synapse.masked_sold_item, comparables)
             response.predicted_price_jpy = price
 
