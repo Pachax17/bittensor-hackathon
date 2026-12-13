@@ -412,6 +412,8 @@ class SpotCheckResult(BaseModel):
     title: Optional[str] = None
     brand: Optional[str] = None
     category: Optional[str] = None
+    created_timestamp: Optional[int] = None
+    check_error: bool = False
     error: Optional[str] = None
 
 
@@ -616,14 +618,15 @@ _MOCK_BY_ID: dict[str, MercariListing] = {item.item_id: item for item in MOCK_CA
 
 
 def to_masked_sold_listing(listing: MercariListing) -> MaskedSoldListing:
-    """Strip price, item_id, and URL from a sold MercariListing for Task 2."""
+    """Strip price, item_id, URL, title, description, and timestamp for Task 2."""
     return MaskedSoldListing(
-        title=listing.title,
+        title=None,
         brand=listing.brand,
         category=listing.category,
         condition=listing.condition,
         size=listing.size,
-        listed_timestamp=listing.created_timestamp,
+        description=None,
+        listed_timestamp=None,
     )
 
 
@@ -644,6 +647,7 @@ class MercariClient:
         # Raw Mercari JSON keyed by item id. mercapi's models drop `item_brand`
         # (search: itemBrand), so we keep the raw payload like Mekke's scraper.
         self._raw_items: dict[str, dict[str, Any]] = {}
+        self._last_item_status: dict[str, int] = {}
 
     async def __aenter__(self) -> "MercariClient":
         if not self.offline_mode and self._client is None:
@@ -683,17 +687,19 @@ class MercariClient:
         brand: str,
         category: Optional[str] = None,
         limit: int = 10,
+        status: Optional[ListingStatus] = None,
     ) -> list[MercariListing]:
-        """Search Mercari Japan listings by brand (and optional category), newest first."""
+        """Search Mercari Japan listings by brand (and optional category/status), newest first."""
         if self.offline_mode:
-            return self._search_mock(brand=brand, category=category, limit=limit)
-        return await self._search_live(brand=brand, category=category, limit=limit)
+            return self._search_mock(brand=brand, category=category, limit=limit, status=status)
+        return await self._search_live(brand=brand, category=category, limit=limit, status=status)
 
     def _search_mock(
         self,
         brand: str,
         category: Optional[str] = None,
         limit: int = 10,
+        status: Optional[ListingStatus] = None,
     ) -> list[MercariListing]:
         brand_q = brand.strip().lower()
         cat_q = category.strip().lower() if category else None
@@ -713,6 +719,7 @@ class MercariClient:
                 or cat_q in item.category.lower()
                 or (cat_canonical is not None and cat_canonical == item.category)
             )
+            and (status is None or item.status == status)
         ]
         matches.sort(key=lambda x: x.created_timestamp or 0, reverse=True)
         return matches[:limit]
@@ -733,7 +740,21 @@ class MercariClient:
             return
 
         async def _capturing_send(request: Any, **kwargs: Any) -> Any:
+            req_item_id: Optional[str] = None
+            url_obj = getattr(request, "url", None)
+            params = getattr(url_obj, "params", None)
+            if params is not None and hasattr(params, "get"):
+                raw_id = params.get("id")
+                if isinstance(raw_id, str) and raw_id:
+                    req_item_id = raw_id
+
             response = await orig_send(request, **kwargs)
+            status_code = getattr(response, "status_code", None)
+            if req_item_id and isinstance(status_code, int):
+                if len(self._last_item_status) > 5000:
+                    self._last_item_status.clear()
+                self._last_item_status[req_item_id] = status_code
+
             try:
                 body = response.json()
             except Exception:  # noqa: BLE001 - non-JSON responses are fine
@@ -822,8 +843,9 @@ class MercariClient:
         brand: str,
         category: Optional[str] = None,
         limit: int = 10,
+        status: Optional[ListingStatus] = None,
     ) -> list[MercariListing]:
-        """Live newest-first Mercari search with brand/noise/category filtering.
+        """Live newest-first Mercari search with brand/noise/category/status filtering.
 
         Searches by brand only (English category words hurt Japanese search recall),
         then keeps listings whose item_brand tag or title genuinely matches the brand
@@ -838,12 +860,19 @@ class MercariClient:
         target_category = canonical_category(category) if category else None
         category_text = category.strip().lower() if category and not target_category else None
 
+        search_status: list[Any] = []
+        if status == ListingStatus.SOLD:
+            search_status = [SearchRequestData.Status.STATUS_SOLD_OUT]
+        elif status == ListingStatus.ON_SALE:
+            search_status = [SearchRequestData.Status.STATUS_ON_SALE]
+
         m = self._get_mercapi()
         try:
             results = await m.search(
                 requested,
                 sort_by=SearchRequestData.SortBy.SORT_CREATED_TIME,
                 sort_order=SearchRequestData.SortOrder.ORDER_DESC,
+                status=search_status,
                 exclude=" ".join(SEARCH_EXCLUDE_KEYWORDS),
             )
         except Exception:
@@ -861,6 +890,8 @@ class MercariClient:
                     listing = None
                 if listing is None or listing.item_id in seen:
                     continue
+                if status is not None and listing.status != status:
+                    continue
                 seen.add(listing.item_id)
                 items.append(listing)
                 if len(items) >= limit:
@@ -877,7 +908,12 @@ class MercariClient:
                 break
         return items
 
-    async def fetch_item(self, item_id: str) -> Optional[MercariListing]:
+    async def fetch_item(
+        self,
+        item_id: str,
+        *,
+        raise_on_error: bool = False,
+    ) -> Optional[MercariListing]:
         """Fetch and normalize a single Mercari listing by item_id (^m\\d{11}$)."""
         if not ITEM_ID_PATTERN.match(item_id):
             return None
@@ -885,13 +921,24 @@ class MercariClient:
             return _MOCK_BY_ID.get(item_id)
 
         m = self._get_mercapi()
+        self._last_item_status.pop(item_id, None)
         try:
             item = await m.item(item_id)
         except Exception:
+            if raise_on_error:
+                raise
             return None
         finally:
             if self.request_delay_s > 0:
                 await asyncio.sleep(self.request_delay_s)
+
+        status_code = self._last_item_status.get(item_id)
+        if status_code == 404:
+            return None
+        if status_code is not None and status_code >= 400:
+            if raise_on_error:
+                raise RuntimeError(f"Mercari item {item_id} returned HTTP {status_code}")
+            return None
 
         if item is None:
             return None
@@ -925,23 +972,35 @@ class MercariClient:
         )
 
     async def spot_check_url(self, url: str) -> SpotCheckResult:
-        """Verify a Mercari listing URL for existence, price_jpy, and status."""
+        """Verify a Mercari listing URL for existence, price_jpy, status, and timestamp."""
         item_id = parse_item_id(url)
         if not item_id:
             return SpotCheckResult(
                 item_id="",
                 url=url,
                 exists=False,
+                check_error=False,
                 error="invalid_url",
             )
 
         canonical_url = build_mercari_url(item_id)
-        item = await self.fetch_item(item_id)
+        try:
+            item = await self.fetch_item(item_id, raise_on_error=True)
+        except Exception as exc:  # noqa: BLE001 - distinguish network/HTTP errors from 404
+            return SpotCheckResult(
+                item_id=item_id,
+                url=canonical_url,
+                exists=False,
+                check_error=True,
+                error=f"network_error:{type(exc).__name__}",
+            )
+
         if item is None:
             return SpotCheckResult(
                 item_id=item_id,
                 url=canonical_url,
                 exists=False,
+                check_error=False,
                 error="not_found",
             )
 
@@ -954,6 +1013,7 @@ class MercariClient:
             title=item.title,
             brand=item.brand,
             category=item.category,
+            created_timestamp=item.created_timestamp,
         )
 
     def get_mock_sold_listings(self, brand: Optional[str] = None) -> list[MercariListing]:

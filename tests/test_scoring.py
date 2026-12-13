@@ -7,7 +7,14 @@ import math
 import pytest
 from pydantic import ValidationError
 
-from subnet.mercari import MOCK_ANCHOR_TIMESTAMP, SpotCheckResult, build_mercari_url
+from subnet.mercari import (
+    MOCK_ANCHOR_TIMESTAMP,
+    MOCK_CATALOG,
+    MercariClient,
+    SpotCheckResult,
+    build_mercari_url,
+    to_masked_sold_listing,
+)
 from subnet.protocol import (
     ItemCondition,
     ListingStatus,
@@ -46,6 +53,11 @@ def _make_spot_check(
     exists: bool = True,
     price_jpy: int | None = None,
     status: ListingStatus | None = None,
+    brand: str | None = None,
+    title: str | None = None,
+    created_timestamp: int | None = None,
+    check_error: bool = False,
+    error: str | None = None,
 ) -> SpotCheckResult:
     return SpotCheckResult(
         item_id=listing.item_id,
@@ -53,8 +65,13 @@ def _make_spot_check(
         exists=exists,
         price_jpy=listing.price_jpy if price_jpy is None else price_jpy,
         status=listing.status if status is None else status,
-        title=listing.title,
-        brand=listing.brand,
+        title=listing.title if title is None else title,
+        brand=listing.brand if brand is None else brand,
+        created_timestamp=(
+            listing.created_timestamp if created_timestamp is None else created_timestamp
+        ),
+        check_error=check_error,
+        error=error,
     )
 
 
@@ -214,6 +231,196 @@ class TestHardGates:
         assert result.passed_gates is False
         assert result.gate_failure_reason == "no_spot_checked_listings_matched"
 
+    def test_future_timestamp_gate(self) -> None:
+        future_listing = _make_listing(
+            item_id="m10000000001",
+            created_timestamp=MOCK_ANCHOR_TIMESTAMP + 60,
+        )
+        synapse = _make_synapse(listings=[future_listing])
+        spot_checks = {
+            future_listing.item_id: _make_spot_check(
+                future_listing, created_timestamp=MOCK_ANCHOR_TIMESTAMP + 60
+            )
+        }
+        result = score_response(synapse, spot_checks=spot_checks, actual_sold_price_jpy=14200)
+        assert result.score == 0.0
+        assert result.passed_gates is False
+        assert result.gate_failure_reason == "future_timestamp:m10000000001"
+
+    def test_spot_check_brand_mismatch_with_query_brand(self) -> None:
+        listing = _make_listing(
+            item_id="m10000000001",
+            brand="Comme des Garcons",
+            title="COMME des GARCONS Jacket",
+        )
+        synapse = _make_synapse(listings=[listing], query_brand="Comme des Garcons")
+        spot_checks = {
+            listing.item_id: _make_spot_check(
+                listing,
+                brand="Yohji Yamamoto",
+                title="Yohji Yamamoto Wool Coat",
+            )
+        }
+        result = score_response(synapse, spot_checks=spot_checks, actual_sold_price_jpy=14200)
+        assert result.score == 0.0
+        assert result.passed_gates is False
+        assert result.gate_failure_reason == "spot_check_brand_mismatch:m10000000001"
+
+    def test_spot_check_brand_mismatch_without_query_brand(self) -> None:
+        listing = _make_listing(
+            item_id="m10000000001",
+            brand="Comme des Garcons",
+            title="COMME des GARCONS Jacket",
+        )
+        synapse = _make_synapse(listings=[listing], query_brand="")
+        spot_checks = {
+            listing.item_id: _make_spot_check(
+                listing,
+                brand="Yohji Yamamoto",
+                title="Yohji Yamamoto Wool Coat",
+            )
+        }
+        result = score_response(synapse, spot_checks=spot_checks, actual_sold_price_jpy=14200)
+        assert result.score == 0.0
+        assert result.passed_gates is False
+        assert result.gate_failure_reason == "spot_check_brand_mismatch:m10000000001"
+
+    def test_spot_check_timestamp_mismatch_rejects_inflation_allows_older_cache(self) -> None:
+        real_ts = MOCK_ANCHOR_TIMESTAMP - 7200
+        # Freshness inflation (> real_ts + 60s) must fail
+        inflated = _make_listing(
+            item_id="m10000000001",
+            created_timestamp=real_ts + 61,
+        )
+        synapse_inflated = _make_synapse(listings=[inflated], include_task2=False)
+        res_inflated = score_response(
+            synapse_inflated,
+            spot_checks={inflated.item_id: _make_spot_check(inflated, created_timestamp=real_ts)},
+        )
+        assert res_inflated.score == 0.0
+        assert res_inflated.passed_gates is False
+        assert res_inflated.gate_failure_reason == "spot_check_timestamp_mismatch:m10000000001"
+
+        # Within tolerance (<= 60s) passes
+        within_tol = _make_listing(
+            item_id="m10000000001",
+            created_timestamp=real_ts + 60,
+        )
+        res_tol = score_response(
+            _make_synapse(listings=[within_tol], include_task2=False),
+            spot_checks={within_tol.item_id: _make_spot_check(within_tol, created_timestamp=real_ts)},
+        )
+        assert res_tol.passed_gates is True
+        assert res_tol.score > 0.0
+
+        # Older cached timestamp (weak miner) stays valid
+        older_cached = _make_listing(
+            item_id="m10000000001",
+            created_timestamp=real_ts - 21 * 24 * 3600,
+        )
+        res_older = score_response(
+            _make_synapse(listings=[older_cached], include_task2=False),
+            spot_checks={
+                older_cached.item_id: _make_spot_check(older_cached, created_timestamp=real_ts)
+            },
+        )
+        assert res_older.passed_gates is True
+        assert res_older.score > 0.0
+
+    def test_price_tolerance_two_percent_boundary(self) -> None:
+        cfg = ScoringConfig()
+        assert cfg.price_tolerance_ratio == 0.02
+
+        # 2.0% difference (9800 vs 10000) -> passes
+        listing_ok = _make_listing(item_id="m10000000001", price_jpy=9800)
+        res_ok = score_response(
+            _make_synapse(listings=[listing_ok], include_task2=False),
+            spot_checks={listing_ok.item_id: _make_spot_check(listing_ok, price_jpy=10000)},
+            config=cfg,
+        )
+        assert res_ok.passed_gates is True
+        assert res_ok.score > 0.0
+
+        # >2.0% difference (9799 vs 10000 = 2.01%) -> fails
+        listing_bad = _make_listing(item_id="m10000000001", price_jpy=9799)
+        res_bad = score_response(
+            _make_synapse(listings=[listing_bad], include_task2=False),
+            spot_checks={listing_bad.item_id: _make_spot_check(listing_bad, price_jpy=10000)},
+            config=cfg,
+        )
+        assert res_bad.passed_gates is False
+        assert res_bad.score == 0.0
+        assert res_bad.gate_failure_reason == "spot_check_price_mismatch:m10000000001"
+
+    def test_spot_check_network_error_inconclusive_partial_and_all(self) -> None:
+        item1 = _make_listing(item_id="m10000000001")
+        item2 = _make_listing(item_id="m10000000002")
+        synapse = _make_synapse(listings=[item1, item2], max_results=2, include_task2=False)
+
+        # Partial network error: item1 timed out (check_error=True, exists=False), item2 valid
+        partial_checks = {
+            item1.item_id: SpotCheckResult(
+                item_id=item1.item_id,
+                url=item1.url,
+                exists=False,
+                check_error=True,
+                error="network_error:TimeoutException",
+            ),
+            item2.item_id: _make_spot_check(item2),
+        }
+        partial_res = score_response(synapse, spot_checks=partial_checks)
+        assert partial_res.passed_gates is True
+        assert partial_res.spot_check_accuracy == 1.0
+        assert partial_res.score > 0.0
+
+        # All spot checks matching miner listings failed due to network error -> still passes
+        all_error_checks = {
+            item1.item_id: SpotCheckResult(
+                item_id=item1.item_id,
+                url=item1.url,
+                exists=False,
+                check_error=True,
+                error="network_error:TimeoutException",
+            ),
+            item2.item_id: SpotCheckResult(
+                item_id=item2.item_id,
+                url=item2.url,
+                exists=False,
+                check_error=True,
+                error="network_error:RuntimeError",
+            ),
+        }
+        all_err_res = score_response(synapse, spot_checks=all_error_checks)
+        assert all_err_res.passed_gates is True
+        assert all_err_res.spot_check_accuracy == 1.0
+        assert all_err_res.score > 0.0
+
+    def test_hybrid_cheater_3_real_7_fabricated_future_timestamps_scores_zero(self) -> None:
+        real_listings = [
+            item
+            for item in MOCK_CATALOG
+            if item.brand == "Comme des Garcons"
+        ][:3]
+        fabricated = [
+            _make_listing(
+                item_id=f"m9999999990{i}",
+                created_timestamp=MOCK_ANCHOR_TIMESTAMP + 3600 * i,
+            )
+            for i in range(1, 8)
+        ]
+        hybrid_listings = real_listings + fabricated
+        synapse = _make_synapse(
+            listings=hybrid_listings,
+            max_results=10,
+            predicted_price_jpy=14200,
+        )
+        # Even if validator spot-checks only the 3 real listings, future timestamps trigger 0.0
+        spot_checks = {item.item_id: _make_spot_check(item) for item in real_listings}
+        result = score_response(synapse, spot_checks=spot_checks, actual_sold_price_jpy=14200)
+        assert result.score == 0.0
+        assert result.passed_gates is False
+        assert result.gate_failure_reason == "future_timestamp:m99999999901"
+
 
 class TestTask1Scoring:
     """Verify Task 1 freshness, completeness, and brand matching."""
@@ -368,3 +575,82 @@ class TestTask2ScoringAndDeterminism:
         )
         assert res1 == res2
         assert res1.model_dump() == res2.model_dump()
+
+
+class TestMercariHardening:
+    """Verify Task 2 masking, status search filtering, and spot-check error classification."""
+
+    def test_to_masked_sold_listing_omits_title_description_and_timestamp(self) -> None:
+        sold_listing = _make_listing(
+            item_id="m10000000003",
+            title="COMME des GARCONS HOMME Striped Shirt S",
+            brand="Comme des Garcons",
+            category="Shirts",
+            price_jpy=14200,
+            status=ListingStatus.SOLD,
+            created_timestamp=MOCK_ANCHOR_TIMESTAMP - 14400,
+        )
+        masked = to_masked_sold_listing(sold_listing)
+        assert masked.brand == "Comme des Garcons"
+        assert masked.category == "Shirts"
+        assert masked.condition == ItemCondition.GOOD
+        assert masked.size == "M"
+        assert masked.title is None
+        assert masked.description is None
+        assert masked.listed_timestamp is None
+
+    @pytest.mark.asyncio
+    async def test_search_mock_filters_by_status(self) -> None:
+        client = MercariClient(offline_mode=True)
+        sold = await client.search(
+            brand="Comme des Garcons", limit=20, status=ListingStatus.SOLD
+        )
+        on_sale = await client.search(
+            brand="Comme des Garcons", limit=20, status=ListingStatus.ON_SALE
+        )
+        assert len(sold) >= 1
+        assert all(item.status == ListingStatus.SOLD for item in sold)
+        assert len(on_sale) >= 1
+        assert all(item.status == ListingStatus.ON_SALE for item in on_sale)
+
+    @pytest.mark.asyncio
+    async def test_spot_check_url_distinguishes_404_vs_network_or_http_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = MercariClient(offline_mode=False, request_delay_s=0.0)
+        item_id = "m10000000001"
+        url = build_mercari_url(item_id)
+
+        class _FakeMercapi:
+            def __init__(self, behavior: str) -> None:
+                self.behavior = behavior
+                self._client = None
+
+            async def item(self, _item_id: str) -> None:
+                if self.behavior == "timeout":
+                    raise TimeoutError("simulated timeout")
+                if self.behavior == "http_503":
+                    client._last_item_status[_item_id] = 503
+                    return None
+                if self.behavior == "http_404":
+                    client._last_item_status[_item_id] = 404
+                    return None
+                return None
+
+        monkeypatch.setattr(client, "_get_mercapi", lambda: _FakeMercapi("timeout"))
+        timeout_res = await client.spot_check_url(url)
+        assert timeout_res.exists is False
+        assert timeout_res.check_error is True
+        assert timeout_res.error == "network_error:TimeoutError"
+
+        monkeypatch.setattr(client, "_get_mercapi", lambda: _FakeMercapi("http_503"))
+        http_err_res = await client.spot_check_url(url)
+        assert http_err_res.exists is False
+        assert http_err_res.check_error is True
+        assert http_err_res.error == "network_error:RuntimeError"
+
+        monkeypatch.setattr(client, "_get_mercapi", lambda: _FakeMercapi("http_404"))
+        not_found_res = await client.spot_check_url(url)
+        assert not_found_res.exists is False
+        assert not_found_res.check_error is False
+        assert not_found_res.error == "not_found"

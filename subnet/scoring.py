@@ -246,7 +246,8 @@ class ScoringConfig(BaseModel):
     task1_weight: float = Field(default=0.5, ge=0.0, le=1.0)
     task2_weight: float = Field(default=0.5, ge=0.0, le=1.0)
     freshness_half_life_seconds: float = Field(default=7 * 24 * 3600, gt=0.0)
-    price_tolerance_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    price_tolerance_ratio: float = Field(default=0.02, ge=0.0, le=1.0)
+    timestamp_tolerance_seconds: int = Field(default=60, ge=0)
     task2_max_relative_error: float = Field(default=1.0, gt=0.0)
     missing_timestamp_freshness: float = Field(default=0.25, ge=0.0, le=1.0)
 
@@ -280,17 +281,23 @@ def _lookup_spot_check(
     return spot_checks.get(listing.item_id) or spot_checks.get(listing.url)
 
 
+def _is_check_error(check: SpotCheckResult) -> bool:
+    """Return True when a spot check failed due to transient network/HTTP error."""
+    return bool(check.check_error or (check.error or "").startswith("network_error"))
+
+
 def _check_hard_gates(
     synapse: ResaleIntelligenceSynapse,
     spot_checks: Mapping[str, SpotCheckResult],
     config: ScoringConfig,
+    ref_ts: Optional[int] = None,
 ) -> Optional[str]:
     """Return a failure reason string if any hard gate is violated, else None."""
     if not synapse.listings:
         return "empty_listings"
 
     query_brand = synapse.query_brand.strip()
-    checked_count = 0
+    matched_count = 0
 
     for listing in synapse.listings:
         parsed_id = parse_item_id(listing.url)
@@ -300,11 +307,22 @@ def _check_hard_gates(
         if query_brand and not matches_brand(query_brand, listing.brand, listing.title):
             return f"off_topic_listing:{listing.item_id}"
 
+        if (
+            ref_ts is not None
+            and listing.created_timestamp is not None
+            and listing.created_timestamp > ref_ts
+        ):
+            return f"future_timestamp:{listing.item_id}"
+
         check = _lookup_spot_check(listing, spot_checks)
         if check is None:
             continue
 
-        checked_count += 1
+        matched_count += 1
+        if _is_check_error(check):
+            # Inconclusive network/HTTP check error: never penalize an honest miner.
+            continue
+
         if not check.exists:
             return f"spot_check_not_found:{listing.item_id}"
         if check.status != listing.status:
@@ -316,7 +334,23 @@ def _check_hard_gates(
         if rel_diff > config.price_tolerance_ratio:
             return f"spot_check_price_mismatch:{listing.item_id}"
 
-    if spot_checks and checked_count == 0:
+        if query_brand:
+            if check.brand is not None or check.title is not None:
+                if not matches_brand(query_brand, check.brand or "", check.title or ""):
+                    return f"spot_check_brand_mismatch:{listing.item_id}"
+        elif check.brand and not is_generic_unknown_brand(check.brand):
+            if not matches_brand(check.brand, listing.brand, listing.title):
+                return f"spot_check_brand_mismatch:{listing.item_id}"
+
+        if (
+            check.created_timestamp is not None
+            and listing.created_timestamp is not None
+            and listing.created_timestamp
+            > check.created_timestamp + config.timestamp_tolerance_seconds
+        ):
+            return f"spot_check_timestamp_mismatch:{listing.item_id}"
+
+    if spot_checks and matched_count == 0:
         return "no_spot_checked_listings_matched"
 
     return None
@@ -366,7 +400,7 @@ def score_response(
     cfg = config or ScoringConfig()
     ref_ts = reference_timestamp if reference_timestamp is not None else synapse.reference_timestamp
 
-    gate_failure = _check_hard_gates(synapse, spot_checks, cfg)
+    gate_failure = _check_hard_gates(synapse, spot_checks, cfg, ref_ts)
     if gate_failure is not None:
         return _zero_result(gate_failure)
 
@@ -378,6 +412,7 @@ def score_response(
             seen_ids.add(item.item_id)
             unique_listings.append(item)
 
+    # Include inconclusive check_error matches so validator timeouts never zero honest miners.
     checked_matches = sum(
         1 for item in unique_listings if _lookup_spot_check(item, spot_checks) is not None
     )
