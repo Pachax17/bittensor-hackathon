@@ -1,14 +1,16 @@
-"""B2B / Mekke.co HTTP Gateway backed by subnet miners and MercariClient."""
+"""B2B / Mekke.co HTTP Gateway backed by subnet miners, PublicBaseline, and CohortStore."""
 
 from __future__ import annotations
 
 import argparse
 from contextlib import asynccontextmanager
-import html
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import random
 import statistics
+import time
 from typing import Any, AsyncIterator, Optional
 
 from fastapi import FastAPI
@@ -18,19 +20,37 @@ import httpx
 from pydantic import BaseModel, Field
 import uvicorn
 
+from subnet.baseline import BaselineBucketStats, PublicBaseline, default_baseline
+from subnet.cohort_store import CohortStore
 from subnet.dashboard import render_dashboard_html
 from subnet.mercari import MOCK_ANCHOR_TIMESTAMP, MercariClient
-from subnet.miner import MinerMode, create_app as create_miner_app, estimate_fair_price_jpy
+from subnet.miner import (
+    HonestTrainCalibrator,
+    MinerMode,
+    _estimate_honest_item_forecast,
+    estimate_fair_price_jpy,
+)
 import subnet.protocol as protocol
 from subnet.protocol import (
+    ForecastChallenge,
+    ForecastItem,
     ItemCondition,
+    ItemForecast,
+    ItemOutcome,
     ListingStatus,
     MaskedSoldListing,
     MercariListing,
     ResaleIntelligenceSynapse,
+    compute_commitment_hash,
+    compute_snapshot_hash,
 )
 from subnet.rescore import audit_log_file
-from subnet.validator import run_validation_round
+from subnet.scoring import (
+    ForecastScoringConfig,
+    MinerForecastSubmission,
+    score_forecast_submissions,
+)
+from subnet.validator import normalize_weights
 
 DEFAULT_CANONICAL_CATEGORIES: tuple[str, ...] = (
     "Outerwear",
@@ -60,6 +80,17 @@ CONDITION_OPTIONS: tuple[tuple[str, str], ...] = (
     (ItemCondition.FAIR.value, "Fair (やや傷や汚れあり)"),
     (ItemCondition.POOR.value, "Poor (全体的に状態が悪い)"),
 )
+
+SELLS_FAST_THRESHOLD = 0.45
+
+_CONDITION_PROB_ADJUSTMENT: dict[ItemCondition, float] = {
+    ItemCondition.NEW: 0.06,
+    ItemCondition.LIKE_NEW: 0.03,
+    ItemCondition.GOOD: 0.0,
+    ItemCondition.FAIR: -0.04,
+    ItemCondition.POOR: -0.08,
+    ItemCondition.UNKNOWN: -0.01,
+}
 
 
 def get_canonical_categories() -> list[str]:
@@ -100,7 +131,7 @@ def synthesize_item_title(
 
 
 class CategoriesResponse(BaseModel):
-    """Canonical garment categories and item conditions supported by Task 1 & Task 2."""
+    """Canonical garment categories and item conditions supported by the gateway."""
 
     categories: list[str]
     conditions: list[str]
@@ -108,7 +139,7 @@ class CategoriesResponse(BaseModel):
 
 
 class ResaleSearchRequest(BaseModel):
-    """B2B search query for verified Mercari Japan resale listings & liquidity metrics."""
+    """B2B search query for Mercari Japan resale listings & liquidity metrics."""
 
     brand: str = Field(..., min_length=1)
     category: Optional[str] = None
@@ -138,7 +169,7 @@ class ResaleSearchResponse(BaseModel):
 
 
 class ResaleEstimateRequest(BaseModel):
-    """Request payload for POST /resale/estimate (title is optional)."""
+    """Request payload for POST /resale/estimate and POST /resale/predict."""
 
     title: Optional[str] = Field(
         default=None,
@@ -149,14 +180,25 @@ class ResaleEstimateRequest(BaseModel):
     condition: ItemCondition = Field(default=ItemCondition.GOOD)
     size: Optional[str] = None
     description: Optional[str] = None
+    listed_price_jpy: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Optional asking price in JPY used to compute mispricing & 72h sell probability.",
+    )
 
 
 class ResaleEstimateResponse(BaseModel):
-    """Response payload for POST /resale/estimate."""
+    """Response payload for POST /resale/estimate and POST /resale/predict."""
 
     source: str
     synthesized_title: str
     predicted_price_jpy: int
+    fair_price_jpy: int
+    sale_prob_72h: float = Field(..., ge=0.0, le=1.0)
+    sells_fast: bool
+    baseline_sale_prob_72h: float = Field(..., ge=0.0, le=1.0)
+    baseline_price_jpy: int
+    data_origin: str
     confidence: float = Field(..., ge=0.0, le=1.0)
     pricing_method: str
     comparable_count: int
@@ -186,6 +228,166 @@ def compute_search_metrics(listings: list[MercariListing]) -> ResaleSearchMetric
         min_price_jpy=min(prices),
         max_price_jpy=max(prices),
     )
+
+
+def _load_baseline_context(
+    db_path: Path,
+    baseline_path: Path,
+    offline_mode: bool,
+) -> tuple[PublicBaseline, dict[str, Any], str]:
+    """Load PublicBaseline + CohortStore aggregate history counts (never exposes secrets)."""
+    store = CohortStore(db_path=db_path)
+    try:
+        records = store.load_historical_records()
+        lifecycle_stats = store.get_lifecycle_stats()
+    finally:
+        store.close()
+
+    neon_count = sum(1 for r in records if str(r.get("data_origin") or "") == "neon_production")
+    synthetic_count = sum(
+        1 for r in records if str(r.get("data_origin") or "") == "synthetic_simulation"
+    )
+    other_count = len(records) - neon_count - synthetic_count
+
+    baseline: Optional[PublicBaseline] = None
+    if baseline_path.exists() and baseline_path.is_file():
+        try:
+            baseline = PublicBaseline.load_json(baseline_path)
+        except Exception:  # noqa: BLE001
+            baseline = None
+
+    if baseline is None:
+        if records:
+            src = "neon_production" if neon_count > 0 else "empirical_sqlite"
+            baseline = PublicBaseline.fit_from_records(records, source=src)
+        else:
+            baseline = default_baseline()
+
+    if neon_count > 0 or baseline.source == "neon_production":
+        data_origin = "neon_production"
+    elif not offline_mode:
+        data_origin = "live_mercari"
+    else:
+        data_origin = "synthetic_simulation"
+
+    history_summary = {
+        "total_historical_records": len(records),
+        "neon_production_items": neon_count,
+        "synthetic_items": synthetic_count,
+        "other_items": other_count,
+        "sold_72h_count": lifecycle_stats["sold_72h_count"],
+        "overall_sale_rate_72h": lifecycle_stats["overall_sale_rate_72h"],
+        "brands_count": lifecycle_stats["brands_count"],
+        "earliest_first_seen": lifecycle_stats["earliest_first_seen"],
+        "latest_first_seen": lifecycle_stats["latest_first_seen"],
+    }
+    return baseline, history_summary, data_origin
+
+
+def _build_baseline_stats_payload(
+    db_path: Path,
+    baseline_path: Path,
+    offline_mode: bool,
+) -> dict[str, Any]:
+    """Build sanitized GET /baseline/stats summary payload."""
+    baseline, history_summary, data_origin = _load_baseline_context(
+        db_path=db_path,
+        baseline_path=baseline_path,
+        offline_mode=offline_mode,
+    )
+
+    brand_buckets: list[BaselineBucketStats] = [
+        bucket
+        for key, bucket in baseline.buckets.items()
+        if key.endswith("::*") and key != "*::*"
+    ]
+    brand_buckets.sort(key=lambda b: (b.total, b.sold_72h), reverse=True)
+
+    category_buckets: list[BaselineBucketStats] = [
+        bucket
+        for key, bucket in baseline.buckets.items()
+        if key.startswith("*::") and key != "*::*"
+    ]
+    category_buckets.sort(key=lambda b: (b.total, b.sold_72h), reverse=True)
+
+    return {
+        "baseline_source": baseline.source,
+        "fitted_at": baseline.fitted_at,
+        "laplace_m": baseline.laplace_m,
+        "global_sale_rate_72h": baseline.global_sale_rate_72h,
+        "global_median_price_jpy": baseline.global_median_price_jpy,
+        "total_records": baseline.total_records,
+        "buckets_count": len(baseline.buckets),
+        "data_origin": data_origin,
+        "history": history_summary,
+        "top_brands": [
+            {
+                "brand": b.key.split("::", 1)[0].title(),
+                "bucket_key": b.key,
+                "total": b.total,
+                "sold_72h": b.sold_72h,
+                "sale_rate_72h": b.sale_rate_72h,
+                "median_price_jpy": b.median_price_jpy,
+                "median_clearing_ratio": b.median_clearing_ratio,
+            }
+            for b in brand_buckets[:10]
+        ],
+        "top_categories": [
+            {
+                "category": b.key.split("::", 1)[1],
+                "bucket_key": b.key,
+                "total": b.total,
+                "sold_72h": b.sold_72h,
+                "sale_rate_72h": b.sale_rate_72h,
+                "median_price_jpy": b.median_price_jpy,
+                "median_clearing_ratio": b.median_clearing_ratio,
+            }
+            for b in category_buckets[:10]
+        ],
+    }
+
+
+def _estimate_72h_sale_prob(
+    baseline_prob: float,
+    fair_price_jpy: int,
+    baseline_price_jpy: int,
+    listed_price_jpy: Optional[int],
+    condition: ItemCondition,
+) -> float:
+    """Estimate 72h sale probability from mispricing ratio and condition tier."""
+    ref_asking = listed_price_jpy if listed_price_jpy and listed_price_jpy > 0 else baseline_price_jpy
+    mispricing = (fair_price_jpy - ref_asking) / max(fair_price_jpy, 1)
+    bounded_mispricing = max(-0.6, min(0.6, mispricing))
+    cond_adj = _CONDITION_PROB_ADJUSTMENT.get(condition, 0.0)
+    prob = baseline_prob + 0.45 * bounded_mispricing + cond_adj
+    return round(max(0.05, min(0.95, prob)), 4)
+
+
+async def _query_miners_predict_first(
+    miner_urls: list[str],
+    payload: dict[str, Any],
+    timeout_s: float = 5.0,
+) -> Optional[tuple[str, dict[str, Any]]]:
+    """Try V2 POST /predict on configured miners before falling back to V1 /query."""
+    if not miner_urls:
+        return None
+    async with httpx.AsyncClient(timeout=timeout_s) as http_client:
+        for url in miner_urls:
+            try:
+                resp = await http_client.post(
+                    f"{url.rstrip('/')}/predict",
+                    json=payload,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                if isinstance(data, dict) and (
+                    data.get("fair_price_jpy") is not None
+                    or data.get("predicted_price_jpy") is not None
+                ):
+                    return url, data
+            except Exception:  # noqa: BLE001
+                continue
+    return None
 
 
 async def _query_miners_first(
@@ -222,8 +424,31 @@ def _find_latest_log_file(log_dirs: list[Path]) -> Optional[Path]:
     return max(candidates, key=lambda p: (p.stat().st_mtime, p.name))
 
 
+def _infer_v2_mode_label(entry: dict[str, Any]) -> str:
+    """Infer a concise role label (honest/baseline/copycat/liar) from a forecast_v2 log entry."""
+    explicit = entry.get("mode")
+    if explicit:
+        return str(explicit)
+    hotkey = str(entry.get("miner_hotkey") or "").lower()
+    url = str(entry.get("miner_url") or "").lower()
+    for candidate in ("honest", "baseline", "copycat", "liar"):
+        if candidate in hotkey or candidate in url:
+            return candidate
+    sr = entry.get("scoring_result") or {}
+    reason = str(sr.get("gate_failure_reason") or "")
+    if sr.get("beat_baseline"):
+        return "honest"
+    if reason == "below_or_equal_public_baseline":
+        return "baseline"
+    if reason == "duplicate_commitment_copy":
+        return "copycat"
+    if reason in ("invalid_commitment_hash", "missing_reveal", "incomplete_forecasts"):
+        return "liar"
+    return "miner"
+
+
 def _build_audit_summary(log_path: Path) -> dict[str, Any]:
-    """Run deterministic rescore audit on log_path and summarize the latest round."""
+    """Run deterministic rescore audit on log_path and summarize the latest round (V1 or forecast_v2)."""
     rounds, miner_evals, mismatches = audit_log_file(log_path)
 
     last_record: Optional[dict[str, Any]] = None
@@ -234,36 +459,97 @@ def _build_audit_summary(log_path: Path) -> dict[str, Any]:
                 last_record = json.loads(stripped)
 
     latest_round: Optional[dict[str, Any]] = None
+    schema_version = "v1"
+    data_origin: Optional[str] = None
+
     if last_record is not None:
-        miners_summary: list[dict[str, Any]] = []
-        for entry in last_record.get("miners", []):
-            sr = entry.get("scoring_result") or {}
-            req = entry.get("request_synapse") or {}
-            miners_summary.append(
-                {
-                    "uid": entry.get("uid"),
-                    "url": entry.get("miner_url"),
-                    "query_brand": req.get("query_brand") or last_record.get("query_brand"),
-                    "score": sr.get("score", 0.0),
-                    "task1_score": sr.get("task1_score", 0.0),
-                    "task2_score": sr.get("task2_score", 0.0),
-                    "passed_gates": sr.get("passed_gates", False),
-                    "gate_failure_reason": sr.get("gate_failure_reason"),
-                    "latency_ms": entry.get("latency_ms"),
-                    "collusion_flagged": bool(entry.get("collusion_flagged", False)),
-                    "weight": entry.get("weight"),
-                }
+        schema_version = str(last_record.get("schema_version") or "v1")
+        weights = last_record.get("weights", []) or []
+
+        if schema_version == "forecast_v2":
+            challenge = last_record.get("challenge") or {}
+            data_origin = str(
+                last_record.get("data_origin")
+                or challenge.get("data_origin")
+                or "synthetic_simulation"
             )
-        latest_round = {
-            "timestamp": last_record.get("timestamp"),
-            "round_index": last_record.get("round_id"),
-            "offline_mode": last_record.get("offline_mode"),
-            "weights": last_record.get("weights", []),
-            "miners": miners_summary,
-        }
+            miners_summary: list[dict[str, Any]] = []
+            for idx, entry in enumerate(last_record.get("miners", [])):
+                sr = entry.get("scoring_result") or {}
+                hotkey = entry.get("miner_hotkey") or sr.get("miner_hotkey") or f"miner-{idx}"
+                weight_val = entry.get("weight")
+                if weight_val is None and idx < len(weights):
+                    weight_val = weights[idx]
+                miners_summary.append(
+                    {
+                        "uid": entry.get("uid", idx),
+                        "miner_hotkey": hotkey,
+                        "mode": _infer_v2_mode_label(entry),
+                        "url": entry.get("miner_url") or f"hotkey:{hotkey}",
+                        "score": sr.get("score", 0.0),
+                        "passed_gates": sr.get("passed_gates", False),
+                        "beat_baseline": sr.get("beat_baseline", False),
+                        "gate_failure_reason": sr.get("gate_failure_reason"),
+                        "brier_score": sr.get("brier_score"),
+                        "baseline_brier_score": sr.get("baseline_brier_score"),
+                        "brier_skill": sr.get("brier_skill"),
+                        "price_mape": sr.get("price_mape"),
+                        "baseline_price_mape": sr.get("baseline_price_mape"),
+                        "price_skill": sr.get("price_skill"),
+                        "combined_skill": sr.get("combined_skill"),
+                        "commitment_verified": entry.get("commitment_verified"),
+                        "latency_ms": entry.get("latency_ms"),
+                        "weight": weight_val,
+                    }
+                )
+            latest_round = {
+                "schema_version": "forecast_v2",
+                "timestamp": last_record.get("timestamp"),
+                "round_index": last_record.get("round_id"),
+                "cohort_id": challenge.get("cohort_id"),
+                "snapshot_hash": challenge.get("snapshot_hash"),
+                "cohort_size": len(challenge.get("items") or []),
+                "data_origin": data_origin,
+                "offline_mode": data_origin == "synthetic_simulation",
+                "weights": weights,
+                "miners": miners_summary,
+            }
+        else:
+            offline_flag = bool(last_record.get("offline_mode", True))
+            data_origin = "synthetic_simulation" if offline_flag else "live_mercari"
+            miners_summary = []
+            for entry in last_record.get("miners", []):
+                sr = entry.get("scoring_result") or {}
+                req = entry.get("request_synapse") or {}
+                miners_summary.append(
+                    {
+                        "uid": entry.get("uid"),
+                        "url": entry.get("miner_url"),
+                        "query_brand": req.get("query_brand") or last_record.get("query_brand"),
+                        "score": sr.get("score", 0.0),
+                        "task1_score": sr.get("task1_score", 0.0),
+                        "task2_score": sr.get("task2_score", 0.0),
+                        "passed_gates": sr.get("passed_gates", False),
+                        "gate_failure_reason": sr.get("gate_failure_reason"),
+                        "latency_ms": entry.get("latency_ms"),
+                        "collusion_flagged": bool(entry.get("collusion_flagged", False)),
+                        "weight": entry.get("weight"),
+                    }
+                )
+            latest_round = {
+                "schema_version": "v1",
+                "timestamp": last_record.get("timestamp"),
+                "round_index": last_record.get("round_id"),
+                "data_origin": data_origin,
+                "offline_mode": offline_flag,
+                "weights": weights,
+                "miners": miners_summary,
+            }
 
     return {
         "found": True,
+        "schema_version": schema_version,
+        "data_origin": data_origin,
         "file": str(log_path),
         "rounds": rounds,
         "miner_evals": miner_evals,
@@ -272,10 +558,201 @@ def _build_audit_summary(log_path: Path) -> dict[str, Any]:
     }
 
 
+async def _run_v2_dashboard_round(
+    db_path: Path,
+    baseline_path: Path,
+    offline_mode: bool,
+) -> dict[str, Any]:
+    """Execute a complete V2 Commit-Reveal + Beat-the-Baseline round across 4 miner modes."""
+    baseline, _, _ = _load_baseline_context(
+        db_path=db_path,
+        baseline_path=baseline_path,
+        offline_mode=offline_mode,
+    )
+    now_ts = int(time.time())
+    cohort_id = f"dashboard-{now_ts}"
+    seed = now_ts % 100000
+
+    store = CohortStore(db_path=db_path)
+    try:
+        items_raw, outcomes_raw, data_origin = store.sample_resolved_backtest_cohort(
+            cohort_id=cohort_id,
+            size=48,
+            seed=seed,
+        )
+    finally:
+        store.close()
+
+    items = [ForecastItem.model_validate(raw) for raw in items_raw]
+    challenge = ForecastChallenge(
+        cohort_id=cohort_id,
+        created_at=now_ts,
+        horizon_hours=72.0,
+        items=items,
+        snapshot_hash=compute_snapshot_hash(items),
+        data_origin=data_origin,
+    )
+    outcomes = {raw["item_id"]: ItemOutcome.model_validate(raw) for raw in outcomes_raw}
+
+    baseline_estimates: dict[str, tuple[float, int]] = {}
+    for item in items:
+        est = baseline.predict_item(
+            item.brand,
+            item.category,
+            listed_price_jpy=item.listed_price_jpy,
+        )
+        baseline_estimates[item.item_id] = (est.sale_prob_72h, est.expected_price_jpy)
+
+    # Honest miner uses train-split SQLite calibration or non-leaking comparables (never reads outcomes).
+    calibrator = HonestTrainCalibrator.from_sqlite(db_path)
+    async with MercariClient(offline_mode=offline_mode) as val_client:
+        brand_comps_cache: dict[str, list[MercariListing]] = {}
+        honest_forecasts: list[ItemForecast] = []
+        for item in items:
+            comps: list[MercariListing] = []
+            if calibrator is None:
+                if item.brand not in brand_comps_cache:
+                    brand_comps_cache[item.brand] = await val_client.search(
+                        brand=item.brand,
+                        category=None,
+                        limit=20,
+                    )
+                comps = brand_comps_cache[item.brand]
+            pred = _estimate_honest_item_forecast(
+                brand=item.brand,
+                category=item.category,
+                condition=item.condition,
+                listed_price_jpy=item.listed_price_jpy,
+                baseline=baseline,
+                title=item.title,
+                size=item.size,
+                item_id=item.item_id,
+                comparables=comps,
+                calibrator=calibrator,
+            )
+            honest_forecasts.append(
+                ItemForecast(
+                    item_id=item.item_id,
+                    sale_prob_72h=pred.sale_prob_72h,
+                    predicted_price_jpy=pred.predicted_price_jpy,
+                )
+            )
+
+    # Baseline miner returns exact PublicBaseline -> 0.0 (below_or_equal_public_baseline).
+    baseline_forecasts = [
+        ItemForecast(
+            item_id=item.item_id,
+            sale_prob_72h=baseline_estimates[item.item_id][0],
+            predicted_price_jpy=baseline_estimates[item.item_id][1],
+        )
+        for item in items
+    ]
+
+    # Copycat miner duplicates honest miner's vector at a later committed_at -> 0.0 (duplicate_commitment_copy).
+    copycat_forecasts = [f.model_copy(deep=True) for f in honest_forecasts]
+
+    # Liar miner commits honest forecasts under one hash then tampers revealed values -> 0.0 (invalid_commitment_hash).
+    liar_committed_forecasts = [f.model_copy(deep=True) for f in honest_forecasts]
+    liar_revealed_forecasts = [
+        ItemForecast(
+            item_id=f.item_id,
+            sale_prob_72h=0.95,
+            predicted_price_jpy=max(1000, int(round(f.predicted_price_jpy * 1.4))),
+        )
+        for f in honest_forecasts
+    ]
+
+    specs = [
+        ("honest", "5HonestMinerForecastV2Hotkey111111111111111", "salt-honest", now_ts + 1, honest_forecasts, honest_forecasts),
+        ("baseline", "5BaselineMinerLazyCopyV2Hotkey22222222222222", "salt-base", now_ts + 2, baseline_forecasts, baseline_forecasts),
+        ("copycat", "5CopycatMinerCloneV2Hotkey33333333333333333", "salt-copy", now_ts + 3, copycat_forecasts, copycat_forecasts),
+        ("liar", "5LiarMinerTamperedRevealV2Hotkey444444444444", "salt-liar", now_ts + 4, liar_committed_forecasts, liar_revealed_forecasts),
+    ]
+
+    rng = random.Random(seed)
+    submissions: list[MinerForecastSubmission] = []
+    miner_meta: list[tuple[int, str, str, float]] = []
+    for idx, (mode_name, hotkey, salt, committed_at, commit_vec, reveal_vec) in enumerate(specs):
+        commit_hash = compute_commitment_hash(
+            challenge.cohort_id,
+            hotkey,
+            salt,
+            commit_vec,
+        )
+        submissions.append(
+            MinerForecastSubmission(
+                miner_hotkey=hotkey,
+                commitment_hash=commit_hash,
+                committed_at=committed_at,
+                salt=salt,
+                forecasts=reveal_vec,
+            )
+        )
+        miner_meta.append((idx, mode_name, hotkey, round(rng.uniform(4.2, 24.5), 2)))
+
+    cfg = ForecastScoringConfig()
+    results_by_hotkey = score_forecast_submissions(
+        challenge=challenge,
+        submissions=submissions,
+        outcomes=outcomes,
+        baseline_estimates=baseline_estimates,
+        config=cfg,
+    )
+    scores = [results_by_hotkey[sub.miner_hotkey].score for sub in submissions]
+    weights = normalize_weights(scores)
+
+    miner_entries: list[dict[str, Any]] = []
+    for (uid, mode_name, hotkey, latency_ms), sub, weight in zip(
+        miner_meta, submissions, weights
+    ):
+        recomputed = compute_commitment_hash(
+            challenge.cohort_id,
+            hotkey,
+            sub.salt or "",
+            sub.forecasts,
+        )
+        miner_entries.append(
+            {
+                "uid": uid,
+                "mode": mode_name,
+                "miner_hotkey": hotkey,
+                "miner_url": f"http://miner-{mode_name}",
+                "latency_ms": latency_ms,
+                "submission": sub.model_dump(mode="json"),
+                "commitment_verified": recomputed == sub.commitment_hash,
+                "scoring_result": results_by_hotkey[hotkey].model_dump(mode="json"),
+                "weight": weight,
+            }
+        )
+
+    return {
+        "schema_version": "forecast_v2",
+        "round_id": 0,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "data_origin": data_origin,
+        "challenge": challenge.model_dump(mode="json"),
+        "baseline_estimates": {
+            item_id: {
+                "sale_prob_72h": est[0],
+                "expected_price_jpy": est[1],
+            }
+            for item_id, est in baseline_estimates.items()
+        },
+        "outcomes": {
+            item_id: outcome.model_dump(mode="json")
+            for item_id, outcome in outcomes.items()
+        },
+        "scoring_config": cfg.model_dump(mode="json"),
+        "miners": miner_entries,
+        "weights": weights,
+    }
+
+
 def _render_dashboard_html(
     offline_mode: bool,
     miner_count: int = 0,
     categories: Optional[list[str]] = None,
+    data_origin: str = "synthetic_simulation",
 ) -> str:
     """Render editorial Mekke.co-inspired Resale Intelligence Console HTML."""
     return render_dashboard_html(
@@ -284,6 +761,7 @@ def _render_dashboard_html(
         categories=categories or get_canonical_categories(),
         brands=list(SUPPORTED_BRANDS),
         conditions=list(CONDITION_OPTIONS),
+        data_origin=data_origin,
     )
 
 
@@ -291,6 +769,8 @@ def create_gateway_app(
     miner_urls: Optional[list[str]] = None,
     offline_mode: bool = True,
     log_dirs: Optional[list[Path]] = None,
+    db_path: Optional[Path] = None,
+    baseline_path: Optional[Path] = None,
 ) -> FastAPI:
     """Create the FastAPI B2B / Mekke.co gateway application."""
     env_miners = [
@@ -302,6 +782,10 @@ def create_gateway_app(
     configured_log_dirs = (
         list(log_dirs) if log_dirs is not None else [Path("logs"), Path("logs/demo")]
     )
+    configured_db_path = db_path if db_path is not None else Path("data/cohorts.db")
+    configured_baseline_path = (
+        baseline_path if baseline_path is not None else Path("data/public_baseline.json")
+    )
     client = MercariClient(offline_mode=offline_mode)
 
     @asynccontextmanager
@@ -311,7 +795,7 @@ def create_gateway_app(
 
     app = FastAPI(
         title="Mekke.co Resale Intelligence Gateway",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     app.add_middleware(
@@ -323,15 +807,23 @@ def create_gateway_app(
     app.state.miner_urls = configured_miners
     app.state.offline_mode = offline_mode
     app.state.log_dirs = configured_log_dirs
+    app.state.db_path = configured_db_path
+    app.state.baseline_path = configured_baseline_path
     app.state.client = client
 
     @app.get("/", response_class=HTMLResponse)
     async def dashboard() -> HTMLResponse:
+        _, _, data_origin = _load_baseline_context(
+            db_path=app.state.db_path,
+            baseline_path=app.state.baseline_path,
+            offline_mode=app.state.offline_mode,
+        )
         return HTMLResponse(
             content=_render_dashboard_html(
                 offline_mode=app.state.offline_mode,
                 miner_count=len(app.state.miner_urls),
                 categories=get_canonical_categories(),
+                data_origin=data_origin,
             )
         )
 
@@ -343,6 +835,14 @@ def create_gateway_app(
             brands=list(SUPPORTED_BRANDS),
         )
 
+    @app.get("/baseline/stats")
+    async def baseline_stats() -> dict[str, Any]:
+        return _build_baseline_stats_payload(
+            db_path=app.state.db_path,
+            baseline_path=app.state.baseline_path,
+            offline_mode=app.state.offline_mode,
+        )
+
     @app.get("/audit/latest")
     async def audit_latest() -> dict[str, Any]:
         latest_path = _find_latest_log_file(app.state.log_dirs)
@@ -350,44 +850,35 @@ def create_gateway_app(
             return {
                 "found": False,
                 "mismatches": 0,
-                "message": "No validator logs found yet. Run ./scripts/demo.sh first.",
+                "message": "No validator logs found yet. Run ./scripts/demo.sh or trigger a V2 round below.",
             }
         return _build_audit_summary(latest_path)
 
     @app.post("/audit/run")
     async def audit_run() -> dict[str, Any]:
-        modes = [MinerMode.HONEST, MinerMode.WEAK, MinerMode.RANDOM, MinerMode.LIAR]
-        miner_urls = [f"http://miner-{m.value}" for m in modes]
-        miner_apps = {
-            url: create_miner_app(mode=mode, offline_mode=app.state.offline_mode)
-            for url, mode in zip(miner_urls, modes)
-        }
-        router_transport = httpx.MockTransport(
-            lambda request: httpx.ASGITransport(
-                app=miner_apps[f"http://{request.url.host}"]
-            ).handle_async_request(request)
-        )
         log_dir = app.state.log_dirs[0] if app.state.log_dirs else Path("logs/demo")
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "validator-dashboard.jsonl"
-        async with MercariClient(offline_mode=app.state.offline_mode) as val_client:
-            async with httpx.AsyncClient(transport=router_transport, timeout=15.0) as http_client:
-                record = await run_validation_round(
-                    round_id=0,
-                    miner_urls=miner_urls,
-                    mercari_client=val_client,
-                    http_client=http_client,
-                    offline_mode=app.state.offline_mode,
-                )
-        log_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        record = await _run_v2_dashboard_round(
+            db_path=app.state.db_path,
+            baseline_path=app.state.baseline_path,
+            offline_mode=app.state.offline_mode,
+        )
+        log_path.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
         return _build_audit_summary(log_path)
 
     @app.get("/health")
     async def health() -> dict[str, object]:
+        _, _, data_origin = _load_baseline_context(
+            db_path=app.state.db_path,
+            baseline_path=app.state.baseline_path,
+            offline_mode=app.state.offline_mode,
+        )
         return {
             "status": "ok",
             "offline_mode": app.state.offline_mode,
             "configured_miners": app.state.miner_urls,
+            "data_origin": data_origin,
         }
 
     @app.post("/resale/search", response_model=ResaleSearchResponse)
@@ -420,8 +911,7 @@ def create_gateway_app(
             metrics=compute_search_metrics(listings),
         )
 
-    @app.post("/resale/estimate", response_model=ResaleEstimateResponse)
-    async def resale_estimate(req: ResaleEstimateRequest) -> ResaleEstimateResponse:
+    async def _run_prediction(req: ResaleEstimateRequest) -> ResaleEstimateResponse:
         resolved_category = _normalize_category_input(req.category) or req.category.strip()
         effective_title = synthesize_item_title(
             title=req.title,
@@ -429,6 +919,19 @@ def create_gateway_app(
             category=resolved_category,
             size=req.size,
         )
+        baseline, _, default_origin = _load_baseline_context(
+            db_path=app.state.db_path,
+            baseline_path=app.state.baseline_path,
+            offline_mode=app.state.offline_mode,
+        )
+        baseline_est = baseline.predict_item(
+            req.brand.strip(),
+            resolved_category,
+            listed_price_jpy=req.listed_price_jpy,
+        )
+        baseline_prob = baseline_est.sale_prob_72h
+        baseline_price = baseline_est.expected_price_jpy
+
         masked = MaskedSoldListing(
             title=effective_title,
             brand=req.brand.strip(),
@@ -437,41 +940,101 @@ def create_gateway_app(
             size=req.size.strip() if req.size and req.size.strip() else None,
             description=req.description,
         )
-        synapse = ResaleIntelligenceSynapse(
-            query_brand=req.brand.strip(),
-            query_category=resolved_category,
-            max_results=10,
-            reference_timestamp=MOCK_ANCHOR_TIMESTAMP,
-            masked_sold_item=masked,
-        )
-        miner_hit = await _query_miners_first(app.state.miner_urls, synapse)
         comparables = await app.state.client.search(
             brand=req.brand.strip(),
             category=None,
             limit=20,
         )
 
-        if miner_hit is not None and miner_hit[1].predicted_price_jpy is not None:
-            miner_url, parsed = miner_hit
-            predicted = parsed.predicted_price_jpy
-            method = "subnet_miner_oracle"
+        predict_hit = await _query_miners_predict_first(
+            app.state.miner_urls,
+            {
+                "title": effective_title,
+                "brand": req.brand.strip(),
+                "category": resolved_category,
+                "condition": req.condition.value,
+                "size": masked.size,
+                "listed_price_jpy": req.listed_price_jpy or baseline_price,
+            },
+        )
+
+        sale_prob_72h: Optional[float] = None
+        data_origin = default_origin
+
+        if predict_hit is not None:
+            miner_url, p_data = predict_hit
+            fair_price = int(
+                p_data.get("fair_price_jpy") or p_data.get("predicted_price_jpy")
+            )
+            if p_data.get("sale_prob_72h") is not None:
+                sale_prob_72h = round(
+                    max(0.0, min(1.0, float(p_data["sale_prob_72h"]))),
+                    4,
+                )
+            if p_data.get("baseline_sale_prob_72h") is not None:
+                baseline_prob = round(
+                    max(0.0, min(1.0, float(p_data["baseline_sale_prob_72h"]))),
+                    4,
+                )
+            if p_data.get("baseline_price_jpy") is not None:
+                baseline_price = int(p_data["baseline_price_jpy"])
+            if p_data.get("data_origin"):
+                data_origin = str(p_data["data_origin"])
+            method = "subnet_miner_predict_v2"
             source = f"miner:{miner_url}"
-            if parsed.listings:
-                comparables = parsed.listings
         else:
-            predicted, method = estimate_fair_price_jpy(masked, comparables)
-            source = "mercari_offline" if app.state.offline_mode else "mercari_live"
+            synapse = ResaleIntelligenceSynapse(
+                query_brand=req.brand.strip(),
+                query_category=resolved_category,
+                max_results=10,
+                reference_timestamp=MOCK_ANCHOR_TIMESTAMP,
+                masked_sold_item=masked,
+            )
+            miner_hit = await _query_miners_first(app.state.miner_urls, synapse)
+            if miner_hit is not None and miner_hit[1].predicted_price_jpy is not None:
+                miner_url, parsed = miner_hit
+                fair_price = parsed.predicted_price_jpy
+                method = "subnet_miner_oracle"
+                source = f"miner:{miner_url}"
+                if parsed.listings:
+                    comparables = parsed.listings
+            else:
+                fair_price, method = estimate_fair_price_jpy(masked, comparables)
+                source = "mercari_offline" if app.state.offline_mode else "mercari_live"
+
+        if sale_prob_72h is None:
+            sale_prob_72h = _estimate_72h_sale_prob(
+                baseline_prob=baseline_prob,
+                fair_price_jpy=fair_price,
+                baseline_price_jpy=baseline_price,
+                listed_price_jpy=req.listed_price_jpy,
+                condition=req.condition,
+            )
 
         confidence = min(0.95, round(0.4 + 0.1 * min(len(comparables), 5), 2))
         return ResaleEstimateResponse(
             source=source,
             synthesized_title=effective_title,
-            predicted_price_jpy=predicted,
+            predicted_price_jpy=fair_price,
+            fair_price_jpy=fair_price,
+            sale_prob_72h=sale_prob_72h,
+            sells_fast=sale_prob_72h >= SELLS_FAST_THRESHOLD,
+            baseline_sale_prob_72h=baseline_prob,
+            baseline_price_jpy=baseline_price,
+            data_origin=data_origin,
             confidence=confidence,
             pricing_method=method,
             comparable_count=len(comparables),
             comparables=comparables[:5],
         )
+
+    @app.post("/resale/estimate", response_model=ResaleEstimateResponse)
+    async def resale_estimate(req: ResaleEstimateRequest) -> ResaleEstimateResponse:
+        return await _run_prediction(req)
+
+    @app.post("/resale/predict", response_model=ResaleEstimateResponse)
+    async def resale_predict(req: ResaleEstimateRequest) -> ResaleEstimateResponse:
+        return await _run_prediction(req)
 
     return app
 
@@ -484,7 +1047,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--miners",
         nargs="*",
         default=None,
-        help="Optional miner URLs to query before falling back to MercariClient.",
+        help="Optional miner URLs to query before falling back to local calibration.",
+    )
+    parser.add_argument(
+        "--db-path",
+        type=Path,
+        default=Path("data/cohorts.db"),
+        help="Path to SQLite CohortStore database.",
+    )
+    parser.add_argument(
+        "--baseline-path",
+        type=Path,
+        default=Path("data/public_baseline.json"),
+        help="Path to fitted PublicBaseline JSON.",
     )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
@@ -503,7 +1078,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[list[str]] = None) -> None:
     args = parse_args(argv)
     offline_mode = not args.live
-    app = create_gateway_app(miner_urls=args.miners, offline_mode=offline_mode)
+    app = create_gateway_app(
+        miner_urls=args.miners,
+        offline_mode=offline_mode,
+        db_path=args.db_path,
+        baseline_path=args.baseline_path,
+    )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

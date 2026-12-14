@@ -15,15 +15,39 @@ from typing import Any, Optional
 
 import bittensor as bt
 import httpx
+from pydantic import BaseModel
 
+from subnet.baseline import PublicBaseline, default_baseline
+from subnet.cohort_store import CohortStore, sign_challenge_snapshot
 from subnet.mercari import (
     MOCK_ANCHOR_TIMESTAMP,
     MercariClient,
     SpotCheckResult,
     to_masked_sold_listing,
 )
-from subnet.protocol import ListingStatus, ResaleIntelligenceSynapse
-from subnet.scoring import ScoringConfig, ScoringResult, score_response
+from subnet.protocol import (
+    ForecastChallenge,
+    ForecastCommitRequest,
+    ForecastCommitResponse,
+    ForecastItem,
+    ForecastRevealRequest,
+    ForecastRevealResponse,
+    ItemOutcome,
+    ListingStatus,
+    MercariListing,
+    ResaleIntelligenceSynapse,
+    compute_commitment_hash,
+    compute_snapshot_hash,
+)
+from subnet.scoring import (
+    ForecastScoringConfig,
+    ForecastScoringResult,
+    MinerForecastSubmission,
+    ScoringConfig,
+    ScoringResult,
+    score_forecast_submissions,
+    score_response,
+)
 
 DEFAULT_MINERS = [
     "http://127.0.0.1:8001",
@@ -489,6 +513,634 @@ def append_jsonl_record(log_path: Path, record: dict[str, Any]) -> None:
         handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
 
 
+# ---------------------------------------------------------------------------
+# V2 Prospective 72-Hour Forecast + Commit-Reveal Validator Orchestration
+# ---------------------------------------------------------------------------
+
+
+def _load_validator_baseline(baseline_path: Optional[str | Path] = None) -> PublicBaseline:
+    """Load PublicBaseline from disk when available, else return cold-start priors."""
+    target = Path(baseline_path) if baseline_path is not None else Path("data/public_baseline.json")
+    if target.exists() and target.is_file():
+        return PublicBaseline.load_json(target)
+    return default_baseline()
+
+
+def build_forecast_challenge(
+    cohort_id: str,
+    items: list[ForecastItem],
+    created_at: int,
+    data_origin: str,
+    horizon_hours: float = 72.0,
+    wallet: Optional[Any] = None,
+) -> ForecastChallenge:
+    """Create a snapshot-hashed (and optionally validator-signed) ForecastChallenge."""
+    challenge = ForecastChallenge(
+        cohort_id=cohort_id,
+        created_at=created_at,
+        horizon_hours=horizon_hours,
+        items=items,
+        snapshot_hash=compute_snapshot_hash(items),
+        data_origin=data_origin,
+    )
+    if wallet is not None:
+        challenge = sign_challenge_snapshot(challenge, wallet)
+    return challenge
+
+
+def compute_baseline_estimates(
+    challenge: ForecastChallenge,
+    baseline: PublicBaseline,
+) -> dict[str, tuple[float, int]]:
+    """Compute PublicBaseline (sale_prob_72h, expected_price_jpy) for every challenge item."""
+    estimates: dict[str, tuple[float, int]] = {}
+    for item in challenge.items:
+        est = baseline.predict_item(
+            item.brand,
+            item.category,
+            listed_price_jpy=item.listed_price_jpy,
+        )
+        estimates[item.item_id] = (est.sale_prob_72h, est.expected_price_jpy)
+    return estimates
+
+
+async def _post_miner_v2(
+    http_client: httpx.AsyncClient,
+    miner_url: str,
+    path: str,
+    payload: BaseModel,
+    response_model: type[BaseModel],
+    wallet: Optional[Any] = None,
+    receiver_ss58: Optional[str] = None,
+) -> tuple[Optional[Any], Optional[str], float]:
+    """POST a Pydantic V2 payload to a miner endpoint with optional bt.http_auth signing."""
+    endpoint = f"{miner_url.rstrip('/')}{path}"
+    start = time.perf_counter()
+    try:
+        if wallet is not None:
+            body_bytes = payload.model_dump_json().encode("utf-8")
+            headers = bt.http_auth.sign(
+                wallet,
+                method="POST",
+                path=path,
+                body=body_bytes,
+                receiver_ss58=receiver_ss58,
+            )
+            headers["Content-Type"] = "application/json"
+            resp = await http_client.post(endpoint, content=body_bytes, headers=headers)
+        else:
+            resp = await http_client.post(endpoint, json=payload.model_dump(mode="json"))
+        resp.raise_for_status()
+        parsed = response_model.model_validate(resp.json())
+        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        return parsed, None, latency_ms
+    except Exception as exc:  # noqa: BLE001
+        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        return None, str(exc), latency_ms
+
+
+async def _collect_commitments(
+    challenge: ForecastChallenge,
+    miner_urls: list[str],
+    miner_uids: list[int],
+    http_client: httpx.AsyncClient,
+    cohort_store: CohortStore,
+    wallet: Optional[Any] = None,
+    miner_hotkeys: Optional[dict[str, str]] = None,
+) -> list[dict[str, Any]]:
+    """Dispatch the exact same ForecastChallenge to all miners and record Phase 1 commits."""
+    commit_records: list[dict[str, Any]] = []
+    used_hotkeys: set[str] = set()
+    last_committed_ms = 0
+
+    for uid, miner_url in zip(miner_uids, miner_urls):
+        expected_hotkey = (miner_hotkeys or {}).get(miner_url)
+        commit_req = ForecastCommitRequest(
+            challenge=challenge,
+            miner_hotkey=expected_hotkey,
+        )
+        parsed, err, latency_ms = await _post_miner_v2(
+            http_client=http_client,
+            miner_url=miner_url,
+            path="/commit",
+            payload=commit_req,
+            response_model=ForecastCommitResponse,
+            wallet=wallet,
+            receiver_ss58=expected_hotkey,
+        )
+
+        committed_ms = max(last_committed_ms + 1, int(time.time_ns() // 1_000_000))
+        last_committed_ms = committed_ms
+
+        if parsed is not None and parsed.cohort_id == challenge.cohort_id:
+            resp_hk = parsed.miner_hotkey.strip() if parsed.miner_hotkey else ""
+            resolved_hk = expected_hotkey or (resp_hk if resp_hk and resp_hk not in used_hotkeys else f"miner-{uid}-{miner_url}")
+            used_hotkeys.add(resolved_hk)
+            commitment_hash: Optional[str] = parsed.commitment_hash
+            cohort_store.save_commitment(
+                cohort_id=challenge.cohort_id,
+                miner_hotkey=resolved_hk,
+                commitment_hash=commitment_hash,
+                committed_at=committed_ms,
+            )
+            commit_records.append(
+                {
+                    "uid": uid,
+                    "miner_url": miner_url,
+                    "miner_hotkey": resolved_hk,
+                    "commitment_hash": commitment_hash,
+                    "committed_at": committed_ms,
+                    "commit_error": None,
+                    "commit_latency_ms": latency_ms,
+                }
+            )
+        else:
+            fallback_hk = expected_hotkey or f"miner-{uid}-{miner_url}"
+            used_hotkeys.add(fallback_hk)
+            commit_records.append(
+                {
+                    "uid": uid,
+                    "miner_url": miner_url,
+                    "miner_hotkey": fallback_hk,
+                    "commitment_hash": None,
+                    "committed_at": None,
+                    "commit_error": err or "cohort_id_mismatch",
+                    "commit_latency_ms": latency_ms,
+                }
+            )
+
+    return commit_records
+
+
+async def _collect_reveals(
+    challenge: ForecastChallenge,
+    commit_records: list[dict[str, Any]],
+    http_client: httpx.AsyncClient,
+    cohort_store: CohortStore,
+    wallet: Optional[Any] = None,
+) -> list[dict[str, Any]]:
+    """Request Phase 2 reveals from committed miners and persist to CohortStore."""
+    reveal_records: list[dict[str, Any]] = []
+
+    for rec in commit_records:
+        if not rec["commitment_hash"]:
+            reveal_records.append(
+                {
+                    **rec,
+                    "salt": None,
+                    "forecasts": [],
+                    "reveal_error": rec["commit_error"] or "missing_commit",
+                    "reveal_latency_ms": 0.0,
+                }
+            )
+            continue
+
+        reveal_req = ForecastRevealRequest(
+            cohort_id=challenge.cohort_id,
+            commitment_hash=rec["commitment_hash"],
+            snapshot_hash=challenge.snapshot_hash,
+        )
+        parsed, err, latency_ms = await _post_miner_v2(
+            http_client=http_client,
+            miner_url=rec["miner_url"],
+            path="/reveal",
+            payload=reveal_req,
+            response_model=ForecastRevealResponse,
+            wallet=wallet,
+            receiver_ss58=rec["miner_hotkey"],
+        )
+        if parsed is not None and parsed.cohort_id == challenge.cohort_id:
+            revealed_at = int(time.time())
+            cohort_store.save_reveal(
+                cohort_id=challenge.cohort_id,
+                miner_hotkey=rec["miner_hotkey"],
+                revealed_at=revealed_at,
+                reveal_json=parsed.model_dump_json(),
+            )
+            reveal_records.append(
+                {
+                    **rec,
+                    "salt": parsed.salt,
+                    "forecasts": parsed.forecasts,
+                    "reveal_error": None,
+                    "reveal_latency_ms": latency_ms,
+                }
+            )
+        else:
+            reveal_records.append(
+                {
+                    **rec,
+                    "salt": None,
+                    "forecasts": [],
+                    "reveal_error": err or "cohort_id_mismatch",
+                    "reveal_latency_ms": latency_ms,
+                }
+            )
+
+    return reveal_records
+
+
+async def _fetch_prospective_items(
+    mercari_client: MercariClient,
+    cohort_size: int,
+    snapshot_ts: int,
+    brand: Optional[str] = None,
+) -> list[ForecastItem]:
+    """Fetch live ON_SALE Mercari listings to open a T0 prospective cohort."""
+    brands = [brand] if brand else list(DEFAULT_BRANDS)
+    items: list[ForecastItem] = []
+    seen_ids: set[str] = set()
+    search_params = inspect.signature(mercari_client.search).parameters
+
+    for b in brands:
+        if len(items) >= cohort_size:
+            break
+        if "status" in search_params:
+            listings = await mercari_client.search(
+                brand=b,
+                limit=max(5, cohort_size),
+                status=ListingStatus.ON_SALE,
+            )
+        else:
+            listings = await mercari_client.search(brand=b, limit=max(5, cohort_size))
+        for listing in listings:
+            if listing.status != ListingStatus.ON_SALE or listing.item_id in seen_ids:
+                continue
+            seen_ids.add(listing.item_id)
+            items.append(
+                ForecastItem(
+                    item_id=listing.item_id,
+                    url=listing.url,
+                    title=listing.title,
+                    brand=listing.brand,
+                    category=listing.category,
+                    condition=listing.condition,
+                    size=listing.size,
+                    listed_price_jpy=listing.price_jpy,
+                    snapshot_timestamp=snapshot_ts,
+                )
+            )
+            if len(items) >= cohort_size:
+                break
+    return items
+
+
+async def _resolve_prospective_outcomes(
+    items: list[ForecastItem],
+    mercari_client: MercariClient,
+    resolved_at: int,
+) -> dict[str, ItemOutcome]:
+    """Resolve matured cohort outcomes via live Mercari spot-checks."""
+    outcomes: dict[str, ItemOutcome] = {}
+    for item in items:
+        check = await mercari_client.spot_check_url(item.url)
+        if check.check_error:
+            outcomes[item.item_id] = ItemOutcome(
+                item_id=item.item_id,
+                sold_within_horizon=False,
+                clearing_price_jpy=item.listed_price_jpy,
+                resolved_at=resolved_at,
+                resolution_error=True,
+            )
+            continue
+
+        sold = (not check.exists) or (check.status == ListingStatus.SOLD)
+        price = (
+            check.price_jpy
+            if (check.price_jpy is not None and check.price_jpy > 0)
+            else item.listed_price_jpy
+        )
+        outcomes[item.item_id] = ItemOutcome(
+            item_id=item.item_id,
+            sold_within_horizon=sold,
+            clearing_price_jpy=price,
+            resolved_at=resolved_at,
+            resolution_error=False,
+        )
+    return outcomes
+
+
+def _score_forecast_cohort(
+    round_id: int,
+    seed: int,
+    challenge: ForecastChallenge,
+    outcomes_map: dict[str, ItemOutcome],
+    baseline_estimates: dict[str, tuple[float, int]],
+    miner_records: list[dict[str, Any]],
+    scoring_config: ForecastScoringConfig,
+    ema_state: Optional[dict[str, float]] = None,
+    ema_alpha: float = 0.3,
+) -> dict[str, Any]:
+    """Score V2 commit-reveal submissions, update hotkey EMA, and build forecast_v2 JSONL."""
+    submissions: list[MinerForecastSubmission] = []
+    for rec in miner_records:
+        submissions.append(
+            MinerForecastSubmission(
+                miner_hotkey=rec["miner_hotkey"],
+                commitment_hash=rec["commitment_hash"],
+                committed_at=rec["committed_at"],
+                salt=rec["salt"],
+                forecasts=rec["forecasts"],
+            )
+        )
+
+    results_map: dict[str, ForecastScoringResult] = score_forecast_submissions(
+        challenge=challenge,
+        submissions=submissions,
+        outcomes=outcomes_map,
+        baseline_estimates=baseline_estimates,
+        config=scoring_config,
+    )
+
+    miner_hotkeys_list = [sub.miner_hotkey for sub in submissions]
+    resolved_uids = [int(rec["uid"]) for rec in miner_records]
+    raw_scores = [results_map[hk].score for hk in miner_hotkeys_list]
+
+    ema_scores_before: Optional[dict[str, float]] = None
+    ema_scores_after: Optional[dict[str, float]] = None
+    if ema_state is not None:
+        ema_scores_before = {k: float(v) for k, v in ema_state.items()}
+        round_scores = {hk: score for hk, score in zip(miner_hotkeys_list, raw_scores)}
+        update_ema_scores(ema_state, round_scores, alpha=ema_alpha)
+        ema_scores_after = {hk: ema_state[hk] for hk in miner_hotkeys_list}
+        weights = normalize_weights([ema_state[hk] for hk in miner_hotkeys_list])
+    else:
+        weights = normalize_weights(raw_scores)
+
+    miner_entries: list[dict[str, Any]] = []
+    for rec, sub, weight in zip(miner_records, submissions, weights):
+        hk = sub.miner_hotkey
+        res = results_map[hk]
+        commit_verified = bool(
+            sub.commitment_hash
+            and sub.salt
+            and sub.forecasts
+            and compute_commitment_hash(challenge.cohort_id, hk, sub.salt, sub.forecasts)
+            == sub.commitment_hash
+        )
+        entry: dict[str, Any] = {
+            "uid": int(rec["uid"]),
+            "miner_url": rec["miner_url"],
+            "miner_hotkey": hk,
+            "commitment_verified": commit_verified,
+            "commit_error": rec.get("commit_error"),
+            "reveal_error": rec.get("reveal_error"),
+            "commit_latency_ms": rec.get("commit_latency_ms", 0.0),
+            "reveal_latency_ms": rec.get("reveal_latency_ms", 0.0),
+            "submission": sub.model_dump(mode="json"),
+            "scoring_result": res.model_dump(mode="json"),
+            "weight": weight,
+        }
+        if ema_state is not None:
+            entry["ema_score"] = ema_state[hk]
+        miner_entries.append(entry)
+
+    record: dict[str, Any] = {
+        "schema_version": "forecast_v2",
+        "round_id": round_id,
+        "round_seed": seed,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "data_origin": challenge.data_origin,
+        "challenge": challenge.model_dump(mode="json"),
+        "baseline_estimates": {
+            item_id: {
+                "sale_prob_72h": float(prob),
+                "expected_price_jpy": int(price),
+            }
+            for item_id, (prob, price) in baseline_estimates.items()
+        },
+        "outcomes": {
+            item_id: outcome.model_dump(mode="json")
+            for item_id, outcome in outcomes_map.items()
+        },
+        "scoring_config": scoring_config.model_dump(mode="json"),
+        "miners": miner_entries,
+        "submissions": [sub.model_dump(mode="json") for sub in submissions],
+        "scoring_results": {
+            hk: results_map[hk].model_dump(mode="json") for hk in miner_hotkeys_list
+        },
+        "miner_hotkeys": miner_hotkeys_list,
+        "miner_uids": resolved_uids,
+        "weights": weights,
+    }
+    if ema_state is not None:
+        record["ema_alpha"] = ema_alpha
+        record["ema_scores_before"] = ema_scores_before
+        record["ema_scores_after"] = ema_scores_after
+    return record
+
+
+async def run_forecast_round(
+    round_id: int,
+    miner_urls: list[str],
+    http_client: httpx.AsyncClient,
+    cohort_store: Optional[CohortStore] = None,
+    baseline: Optional[PublicBaseline] = None,
+    mercari_client: Optional[MercariClient] = None,
+    cohort_size: int = 48,
+    backtest_cohort: bool = True,
+    scoring_config: Optional[ForecastScoringConfig] = None,
+    offline_mode: bool = True,
+    round_seed: Optional[int] = None,
+    wallet: Optional[Any] = None,
+    miner_hotkeys: Optional[dict[str, str]] = None,
+    miner_uids: Optional[list[int]] = None,
+    ema_state: Optional[dict[str, float]] = None,
+    ema_alpha: float = 0.3,
+    brand: Optional[str] = None,
+    now_ts: Optional[int] = None,
+) -> dict[str, Any]:
+    """Execute one V2 72-hour Commit-Reveal + Beat-the-Baseline validation round."""
+    if miner_uids is not None and len(miner_uids) != len(miner_urls):
+        raise ValueError("miner_uids length must match miner_urls length")
+
+    cfg = scoring_config or ForecastScoringConfig()
+    active_store = cohort_store if cohort_store is not None else CohortStore()
+    active_baseline = baseline if baseline is not None else _load_validator_baseline()
+    seed = int(time.time_ns()) if round_seed is None else int(round_seed)
+    resolved_uids = list(miner_uids) if miner_uids is not None else list(range(len(miner_urls)))
+    current_ts = now_ts if now_ts is not None else (MOCK_ANCHOR_TIMESTAMP if offline_mode else int(time.time()))
+
+    if backtest_cohort:
+        cohort_id = f"backtest-{round_id}-{seed}"
+        raw_items, raw_outcomes, data_origin = active_store.sample_resolved_backtest_cohort(
+            cohort_id=cohort_id,
+            size=cohort_size,
+            seed=seed,
+        )
+        items = [ForecastItem.model_validate(item) for item in raw_items]
+        outcomes_map = {
+            item_id: ItemOutcome.model_validate(outcome)
+            for outcome in raw_outcomes
+            for item_id in [str(outcome["item_id"])]
+        }
+        challenge = build_forecast_challenge(
+            cohort_id=cohort_id,
+            items=items,
+            created_at=current_ts,
+            horizon_hours=72.0,
+            data_origin=data_origin,
+            wallet=wallet,
+        )
+        active_store.save_cohort(
+            cohort_id=challenge.cohort_id,
+            created_at=challenge.created_at,
+            horizon_hours=challenge.horizon_hours,
+            snapshot_hash=challenge.snapshot_hash,
+            validator_hotkey=challenge.validator_hotkey,
+            validator_signature=challenge.validator_signature,
+            data_origin=challenge.data_origin,
+            payload_json=challenge.model_dump_json(),
+            outcomes_json=json.dumps({k: v.model_dump(mode="json") for k, v in outcomes_map.items()}),
+            resolved_at=current_ts,
+        )
+        baseline_estimates = compute_baseline_estimates(challenge, active_baseline)
+        commit_records = await _collect_commitments(
+            challenge=challenge,
+            miner_urls=miner_urls,
+            miner_uids=resolved_uids,
+            http_client=http_client,
+            cohort_store=active_store,
+            wallet=wallet,
+            miner_hotkeys=miner_hotkeys,
+        )
+        reveal_records = await _collect_reveals(
+            challenge=challenge,
+            commit_records=commit_records,
+            http_client=http_client,
+            cohort_store=active_store,
+            wallet=wallet,
+        )
+        return _score_forecast_cohort(
+            round_id=round_id,
+            seed=seed,
+            challenge=challenge,
+            outcomes_map=outcomes_map,
+            baseline_estimates=baseline_estimates,
+            miner_records=reveal_records,
+            scoring_config=cfg,
+            ema_state=ema_state,
+            ema_alpha=ema_alpha,
+        )
+
+    # Prospective live mode: open a T0 cohort if mercari_client is provided, then resolve matured cohorts.
+    if mercari_client is None:
+        raise ValueError("mercari_client is required for prospective live forecast rounds")
+
+    opened_cohort_id: Optional[str] = None
+    committed_count = 0
+    prospective_items = await _fetch_prospective_items(
+        mercari_client=mercari_client,
+        cohort_size=cohort_size,
+        snapshot_ts=current_ts,
+        brand=brand,
+    )
+    if prospective_items:
+        opened_cohort_id = f"prospective-{round_id}-{current_ts}-{seed}"
+        prospective_challenge = build_forecast_challenge(
+            cohort_id=opened_cohort_id,
+            items=prospective_items,
+            created_at=current_ts,
+            horizon_hours=72.0,
+            data_origin="prospective_live",
+            wallet=wallet,
+        )
+        active_store.save_cohort(
+            cohort_id=prospective_challenge.cohort_id,
+            created_at=prospective_challenge.created_at,
+            horizon_hours=prospective_challenge.horizon_hours,
+            snapshot_hash=prospective_challenge.snapshot_hash,
+            validator_hotkey=prospective_challenge.validator_hotkey,
+            validator_signature=prospective_challenge.validator_signature,
+            data_origin=prospective_challenge.data_origin,
+            payload_json=prospective_challenge.model_dump_json(),
+        )
+        commits = await _collect_commitments(
+            challenge=prospective_challenge,
+            miner_urls=miner_urls,
+            miner_uids=resolved_uids,
+            http_client=http_client,
+            cohort_store=active_store,
+            wallet=wallet,
+            miner_hotkeys=miner_hotkeys,
+        )
+        committed_count = sum(1 for c in commits if c["commitment_hash"])
+
+    unresolved = active_store.list_unresolved_cohorts()
+    for row in unresolved:
+        horizon_secs = int(float(row["horizon_hours"]) * 3600)
+        if current_ts - int(row["created_at"]) < horizon_secs:
+            continue
+
+        matured_challenge = ForecastChallenge.model_validate_json(row["payload_json"])
+        outcomes_map = await _resolve_prospective_outcomes(
+            items=matured_challenge.items,
+            mercari_client=mercari_client,
+            resolved_at=current_ts,
+        )
+        active_store.save_outcomes(
+            cohort_id=matured_challenge.cohort_id,
+            outcomes_json=json.dumps({k: v.model_dump(mode="json") for k, v in outcomes_map.items()}),
+            resolved_at=current_ts,
+        )
+        stored_commits = active_store.list_commitments(matured_challenge.cohort_id)
+        commit_by_hk = {c["miner_hotkey"]: c for c in stored_commits}
+
+        matured_commit_records: list[dict[str, Any]] = []
+        for uid, miner_url in zip(resolved_uids, miner_urls):
+            hk = (miner_hotkeys or {}).get(miner_url) or f"miner-{uid}-{miner_url}"
+            if hk not in commit_by_hk:
+                # Match by miner_hotkey fallback stored during commit if no explicit map was provided
+                for stored_hk in commit_by_hk:
+                    if stored_hk.startswith(f"miner-{uid}-") or stored_hk.endswith(f"-{miner_url.rsplit(':', 1)[-1]}"):
+                        hk = stored_hk
+                        break
+            stored = commit_by_hk.get(hk)
+            matured_commit_records.append(
+                {
+                    "uid": uid,
+                    "miner_url": miner_url,
+                    "miner_hotkey": hk,
+                    "commitment_hash": stored["commitment_hash"] if stored else None,
+                    "committed_at": stored["committed_at"] if stored else None,
+                    "commit_error": None if stored else "missing_commit",
+                    "commit_latency_ms": 0.0,
+                }
+            )
+
+        reveal_records = await _collect_reveals(
+            challenge=matured_challenge,
+            commit_records=matured_commit_records,
+            http_client=http_client,
+            cohort_store=active_store,
+            wallet=wallet,
+        )
+        baseline_estimates = compute_baseline_estimates(matured_challenge, active_baseline)
+        record = _score_forecast_cohort(
+            round_id=round_id,
+            seed=seed,
+            challenge=matured_challenge,
+            outcomes_map=outcomes_map,
+            baseline_estimates=baseline_estimates,
+            miner_records=reveal_records,
+            scoring_config=cfg,
+            ema_state=ema_state,
+            ema_alpha=ema_alpha,
+        )
+        if opened_cohort_id:
+            record["opened_cohort_id"] = opened_cohort_id
+        return record
+
+    return {
+        "schema_version": "forecast_v2_pending",
+        "round_id": round_id,
+        "cohort_id": opened_cohort_id,
+        "data_origin": "prospective_live",
+        "committed_miners": committed_count,
+        "pending_cohorts": len(unresolved),
+    }
+
+
 async def run_validator(args: argparse.Namespace) -> Path:
     """Run the validator loop (single round or continuous) and return log file path."""
     offline_mode = not args.live
@@ -524,6 +1176,10 @@ async def run_validator(args: argparse.Namespace) -> Path:
 
     ema_state: dict[str, float] = {}
     round_id = 0
+    is_v2 = bool(getattr(args, "v2", False))
+    cohort_store = CohortStore(db_path=args.db_path) if is_v2 else None
+    validator_baseline = _load_validator_baseline(args.baseline_path) if is_v2 else None
+
     async with (
         MercariClient(offline_mode=offline_mode) as mercari_client,
         httpx.AsyncClient(timeout=args.timeout) as http_client,
@@ -551,44 +1207,93 @@ async def run_validator(args: argparse.Namespace) -> Path:
                 round_miner_uids = None
                 round_miner_hotkeys = None
 
-            record = await run_validation_round(
-                round_id=round_id,
-                miner_urls=round_miner_urls,
-                mercari_client=mercari_client,
-                http_client=http_client,
-                brand=args.brand,
-                category=args.category,
-                max_results=args.max_results,
-                spot_check_sample_size=args.spot_check_k,
-                scoring_config=scoring_config,
-                offline_mode=offline_mode,
-                wallet=signing_wallet,
-                miner_hotkeys=round_miner_hotkeys,
-                miner_uids=round_miner_uids,
-                ema_state=ema_state,
-                ema_alpha=args.ema_alpha,
-            )
-            append_jsonl_record(log_path, record)
-
-            brands_used = [m["request_synapse"]["query_brand"] for m in record["miners"]]
-            print(
-                f"[round {round_id}] brands={brands_used} weights={record['weights']} "
-                f"scores={[m['scoring_result']['score'] for m in record['miners']]}"
-            )
-
-            if args.onchain and round_miner_urls:
-                uids = [m["uid"] for m in record["miners"]]
-                receipt = submit_weights_onchain(
-                    uids=uids,
-                    weights=record["weights"],
-                    netuid=args.netuid,
-                    wallet=chain_wallet,
-                    subtensor=subtensor,
+            if is_v2:
+                record = await run_forecast_round(
+                    round_id=round_id,
+                    miner_urls=round_miner_urls,
+                    http_client=http_client,
+                    cohort_store=cohort_store,
+                    baseline=validator_baseline,
+                    mercari_client=mercari_client,
+                    cohort_size=args.cohort_size,
+                    backtest_cohort=args.backtest_cohort,
+                    offline_mode=offline_mode,
+                    wallet=signing_wallet,
+                    miner_hotkeys=round_miner_hotkeys,
+                    miner_uids=round_miner_uids,
+                    ema_state=ema_state,
+                    ema_alpha=args.ema_alpha,
+                    brand=args.brand,
                 )
+                if args.onchain and record.get("data_origin") == "synthetic_simulation":
+                    raise ValueError(
+                        "Refusing to submit --onchain weights from synthetic_simulation data."
+                    )
+                if record.get("schema_version") == "forecast_v2":
+                    append_jsonl_record(log_path, record)
+                    print(
+                        f"[v2 round {round_id}] cohort={record['challenge']['cohort_id']} "
+                        f"origin={record['data_origin']} weights={record['weights']} "
+                        f"scores={[m['scoring_result']['score'] for m in record['miners']]}"
+                    )
+                    if args.onchain and round_miner_urls:
+                        uids = [m["uid"] for m in record["miners"]]
+                        receipt = submit_weights_onchain(
+                            uids=uids,
+                            weights=record["weights"],
+                            netuid=args.netuid,
+                            wallet=chain_wallet,
+                            subtensor=subtensor,
+                        )
+                        print(
+                            f"[v2 round {round_id}] on-chain SetWeights netuid={args.netuid} "
+                            f"receipt={receipt}"
+                        )
+                else:
+                    print(
+                        f"[v2 round {round_id}] prospective cohort={record.get('cohort_id')} "
+                        f"committed={record.get('committed_miners')} "
+                        f"pending_cohorts={record.get('pending_cohorts')}"
+                    )
+            else:
+                record = await run_validation_round(
+                    round_id=round_id,
+                    miner_urls=round_miner_urls,
+                    mercari_client=mercari_client,
+                    http_client=http_client,
+                    brand=args.brand,
+                    category=args.category,
+                    max_results=args.max_results,
+                    spot_check_sample_size=args.spot_check_k,
+                    scoring_config=scoring_config,
+                    offline_mode=offline_mode,
+                    wallet=signing_wallet,
+                    miner_hotkeys=round_miner_hotkeys,
+                    miner_uids=round_miner_uids,
+                    ema_state=ema_state,
+                    ema_alpha=args.ema_alpha,
+                )
+                append_jsonl_record(log_path, record)
+
+                brands_used = [m["request_synapse"]["query_brand"] for m in record["miners"]]
                 print(
-                    f"[round {round_id}] on-chain SetWeights netuid={args.netuid} "
-                    f"receipt={receipt}"
+                    f"[round {round_id}] brands={brands_used} weights={record['weights']} "
+                    f"scores={[m['scoring_result']['score'] for m in record['miners']]}"
                 )
+
+                if args.onchain and round_miner_urls:
+                    uids = [m["uid"] for m in record["miners"]]
+                    receipt = submit_weights_onchain(
+                        uids=uids,
+                        weights=record["weights"],
+                        netuid=args.netuid,
+                        wallet=chain_wallet,
+                        subtensor=subtensor,
+                    )
+                    print(
+                        f"[round {round_id}] on-chain SetWeights netuid={args.netuid} "
+                        f"receipt={receipt}"
+                    )
 
             round_id += 1
             if args.once:
@@ -658,6 +1363,34 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--wallet-name", default="validator", help="Bittensor wallet name.")
     parser.add_argument("--wallet-hotkey", default="default", help="Bittensor hotkey name.")
     parser.add_argument("--network", default="test", help="Bittensor network (test/local/finney).")
+    parser.add_argument(
+        "--v2",
+        "--forecast-v2",
+        dest="v2",
+        action="store_true",
+        help="Run V2 72-hour Forecast + Commit-Reveal + Beat-the-Baseline validation loop.",
+    )
+    parser.add_argument(
+        "--backtest-cohort",
+        action="store_true",
+        help="Sample resolved cohorts from CohortStore for immediate V2 scoring.",
+    )
+    parser.add_argument(
+        "--cohort-size",
+        type=int,
+        default=48,
+        help="Number of items per V2 forecast cohort (default: 48).",
+    )
+    parser.add_argument(
+        "--db-path",
+        default="data/cohorts.db",
+        help="SQLite CohortStore database path (default: data/cohorts.db).",
+    )
+    parser.add_argument(
+        "--baseline-path",
+        default="data/public_baseline.json",
+        help="PublicBaseline JSON path (default: data/public_baseline.json).",
+    )
     return parser.parse_args(argv)
 
 

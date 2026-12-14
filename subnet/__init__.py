@@ -1,28 +1,83 @@
-"""Mekke Resale Intelligence Bittensor Subnet (Option B)."""
+"""Mekke Resale Intelligence Bittensor Subnet (Option B + V2 72h Forecast)."""
 
+from subnet.baseline import BaselineEstimate, PublicBaseline, default_baseline
+from subnet.cohort_store import CohortStore, sign_challenge_snapshot, verify_challenge_signature
 from subnet.mercari import MercariClient, SpotCheckResult
-from subnet.miner import MinerMode
+from subnet.miner import MinerMode, PredictRequest, PredictResponse, create_app
 from subnet.protocol import (
+    ForecastChallenge,
+    ForecastCommitRequest,
+    ForecastCommitResponse,
+    ForecastItem,
+    ForecastRevealRequest,
+    ForecastRevealResponse,
     ItemCondition,
+    ItemForecast,
+    ItemOutcome,
     ListingStatus,
     MaskedSoldListing,
     MercariListing,
     ResaleIntelligenceSynapse,
+    compute_commitment_hash,
+    compute_snapshot_hash,
 )
-from subnet.scoring import ScoringConfig, ScoringResult, score_response
-from subnet.validator import normalize_weights
+from subnet.scoring import (
+    ForecastScoringConfig,
+    ForecastScoringResult,
+    MinerForecastSubmission,
+    ScoringConfig,
+    ScoringResult,
+    score_forecast_submissions,
+    score_response,
+)
+from subnet.validator import (
+    build_forecast_challenge,
+    compute_baseline_estimates,
+    normalize_weights,
+    run_forecast_round,
+    run_validation_round,
+    update_ema_scores,
+)
 
 __all__ = [
+    "BaselineEstimate",
+    "CohortStore",
+    "ForecastChallenge",
+    "ForecastCommitRequest",
+    "ForecastCommitResponse",
+    "ForecastItem",
+    "ForecastRevealRequest",
+    "ForecastRevealResponse",
+    "ForecastScoringConfig",
+    "ForecastScoringResult",
     "ItemCondition",
+    "ItemForecast",
+    "ItemOutcome",
     "ListingStatus",
     "MaskedSoldListing",
     "MercariClient",
     "MercariListing",
+    "MinerForecastSubmission",
     "MinerMode",
+    "PredictRequest",
+    "PredictResponse",
+    "PublicBaseline",
     "ResaleIntelligenceSynapse",
     "ScoringConfig",
     "ScoringResult",
     "SpotCheckResult",
+    "build_forecast_challenge",
+    "compute_baseline_estimates",
+    "compute_commitment_hash",
+    "compute_snapshot_hash",
+    "create_app",
+    "default_baseline",
     "normalize_weights",
+    "run_forecast_round",
+    "run_validation_round",
+    "score_forecast_submissions",
     "score_response",
+    "sign_challenge_snapshot",
+    "update_ema_scores",
+    "verify_challenge_signature",
 ]

@@ -1,9 +1,19 @@
-"""Mekke.co-inspired interactive Resale Intelligence & Bittensor Audit Console."""
+"""Mekke.co-inspired interactive 72h Forecast, Baseline & Bittensor Audit Console."""
 
 from __future__ import annotations
 
 import html
-from typing import Optional
+
+
+def _origin_badge_info(data_origin: str, offline_mode: bool) -> tuple[str, str]:
+    """Return (label, css_class) for honest data_origin disclosure."""
+    if data_origin == "neon_production":
+        return "Neon Production History", "badge-live"
+    if data_origin == "prospective_live":
+        return "Prospective Live", "badge-live"
+    if data_origin == "live_mercari" and not offline_mode:
+        return "Live Mercari Japan", "badge-live"
+    return "Synthetic Simulation (Offline)", "badge-warn"
 
 
 def render_dashboard_html(
@@ -12,14 +22,14 @@ def render_dashboard_html(
     categories: list[str],
     brands: list[str],
     conditions: list[tuple[str, str]],
+    data_origin: str = "synthetic_simulation",
 ) -> str:
-    """Render the spacious, interactive Mekke.co-inspired Resale Intelligence UI."""
-    mode_label = "Offline Catalog" if offline_mode else "Live Mercari Japan"
-    mode_class = "badge-neutral" if offline_mode else "badge-live"
+    """Render the spacious, interactive Mekke.co-inspired 72h Forecast & Audit UI."""
+    origin_label, origin_class = _origin_badge_info(data_origin, offline_mode)
     routing_text = (
         f"{miner_count} subnet miner{'s' if miner_count != 1 else ''} connected"
         if miner_count > 0
-        else "Direct MercariClient mode"
+        else "Local calibration + baseline mode"
     )
 
     brand_opts = "\n".join(
@@ -44,7 +54,7 @@ def render_dashboard_html(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Mekke 見っけ — Resale Intelligence Subnet</title>
+  <title>Mekke 見っけ — 72h Resale Forecast Subnet</title>
   <style>
     :root {{
       --canvas: #f6f5f1;
@@ -137,6 +147,8 @@ def render_dashboard_html(
     .badge-dot {{ width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }}
     .badge-live {{ background: var(--emerald-bg); border-color: var(--emerald-line); color: var(--emerald); }}
     .badge-live .badge-dot {{ background: var(--emerald); }}
+    .badge-warn {{ background: var(--amber-bg); border-color: var(--amber-line); color: var(--amber); }}
+    .badge-warn .badge-dot {{ background: var(--amber); }}
     .badge-fail {{ background: var(--crimson-bg); border-color: var(--crimson-line); color: var(--crimson); }}
     .badge-fail .badge-dot {{ background: var(--crimson); }}
 
@@ -388,21 +400,55 @@ def render_dashboard_html(
     }}
     .st-sale {{ background: var(--emerald-bg); color: var(--emerald); border: 1px solid var(--emerald-line); }}
     .st-sold {{ background: var(--surface); color: var(--muted); border: 1px solid var(--line-strong); }}
+    .st-warn {{ background: var(--amber-bg); color: var(--amber); border: 1px solid var(--amber-line); }}
+    .st-fail {{ background: var(--crimson-bg); color: var(--crimson); border: 1px solid var(--crimson-line); }}
 
-    /* Oracle Hero */
-    .oracle-hero {{
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 20px;
-      padding: 22px;
+    /* Tab 2 Dual Forecast Hero */
+    .forecast-hero-grid {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      margin-bottom: 18px;
+    }}
+    @media (max-width: 720px) {{ .forecast-hero-grid {{ grid-template-columns: 1fr; }} }}
+    .forecast-box {{
+      padding: 20px;
       background: var(--surface);
       border: 1px solid var(--line);
       border-radius: 10px;
-      margin-bottom: 20px;
     }}
-    .oracle-price {{ font-size: 32px; font-weight: 700; letter-spacing: -0.02em; }}
+    .oracle-price {{ font-size: 32px; font-weight: 700; letter-spacing: -0.02em; margin: 4px 0; }}
+    .vs-baseline {{
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--line);
+      font-size: 12px;
+      color: var(--ink-soft);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }}
+
+    /* Baseline table */
+    .brand-table {{
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }}
+    .brand-table th {{
+      text-align: left;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--line);
+    }}
+    .brand-table td {{
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--line);
+    }}
 
     /* Audit Score Bars */
     .miner-row {{
@@ -462,11 +508,11 @@ def render_dashboard_html(
   <header class="header">
     <div class="header-inner">
       <div>
-        <h1 class="brand-title">Mekke 見っけ <span class="brand-sub">Resale Intelligence Subnet</span></h1>
-        <p class="header-desc">One unified second-hand market index &amp; fair-price oracle, verified by Bittensor miners.</p>
+        <h1 class="brand-title">Mekke 見っけ <span class="brand-sub">72h Resale Forecast Subnet</span></h1>
+        <p class="header-desc">Predicting what sells within 72 hours on the secondhand market—and at what clearing price—verified via Commit-Reveal against PublicBaseline.</p>
       </div>
       <div class="badges">
-        <span class="badge {mode_class}"><span class="badge-dot"></span>{html.escape(mode_label)}</span>
+        <span id="origin-badge" class="badge {origin_class}"><span class="badge-dot"></span>{html.escape(origin_label)}</span>
         <span class="badge"><span class="badge-dot"></span>{html.escape(routing_text)}</span>
         <span id="audit-badge" class="badge"><span class="badge-dot"></span>Audit: checking…</span>
       </div>
@@ -475,20 +521,20 @@ def render_dashboard_html(
 
   <nav class="nav-bar" aria-label="Workspace Tabs">
     <div class="nav-inner">
-      <button class="tab-btn active" data-tab="tab-search">01 · Brand Liquidity</button>
-      <button class="tab-btn" data-tab="tab-oracle">02 · Fair-Price Oracle</button>
-      <button class="tab-btn" data-tab="tab-audit">03 · Bittensor Audit &amp; Vision</button>
+      <button class="tab-btn active" data-tab="tab-search">01 · Brand Liquidity &amp; Baseline</button>
+      <button class="tab-btn" data-tab="tab-oracle">02 · Prix juste &amp; Part vite (72h)</button>
+      <button class="tab-btn" data-tab="tab-audit">03 · Commit-Reveal 72h &amp; Audit</button>
     </div>
   </nav>
 
   <main class="main">
-    <!-- TAB 1: BRAND LIQUIDITY -->
+    <!-- TAB 1: BRAND LIQUIDITY & PUBLIC BASELINE -->
     <section id="tab-search" class="panel active">
       <div class="panel-grid">
         <div class="card">
-          <div class="eyebrow">Task 1 · Verified Collection</div>
+          <div class="eyebrow">Market Feed &amp; Historical Calibration</div>
           <h2>Explore Brand Liquidity</h2>
-          <p class="lead">Query live or mock Mercari Japan inventory. Miners are penalized to 0.0 if any URL, brand, or price fails verification.</p>
+          <p class="lead">Inspect Mercari Japan listings alongside empirical 72-hour sell-through baselines calibrated from resolved lifecycle data.</p>
 
           <div class="chips-label">Quick Presets</div>
           <div class="chips">
@@ -516,30 +562,38 @@ def render_dashboard_html(
               <input id="search-limit" type="number" min="1" max="50" value="8" />
             </div>
           </div>
-          <button id="btn-search" class="btn-primary" type="button" onclick="runSearch()">Fetch Verified Listings</button>
+          <button id="btn-search" class="btn-primary" type="button" onclick="runSearch()">Fetch Market Listings</button>
         </div>
 
-        <div class="card">
-          <div id="search-results">
-            <div class="empty">Loading initial brand liquidity…</div>
+        <div style="display:flex; flex-direction:column; gap:20px;">
+          <div class="card">
+            <div id="search-results">
+              <div class="empty">Loading initial brand liquidity…</div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="eyebrow">PublicBaseline &amp; CohortStore Stats</div>
+            <h2 style="margin-bottom:6px;">Empirical Reference Benchmark</h2>
+            <p class="lead">Miners must beat this Laplace-smoothed historical baseline to earn rewards.</p>
+            <div id="baseline-stats-box"><div class="empty">Loading baseline statistics…</div></div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- TAB 2: FAIR-PRICE ORACLE -->
+    <!-- TAB 2: PRIX JUSTE & PART VITE (72H FORECAST) -->
     <section id="tab-oracle" class="panel">
       <div class="panel-grid">
         <div class="card">
-          <div class="eyebrow">Task 2 · Fair-Price Oracle</div>
-          <h2>Estimate Resale Value</h2>
-          <p class="lead">Select structured item criteria—no full title required. Miners compete on price accuracy against real sold items.</p>
+          <div class="eyebrow">Mekke.co Product Signal · 72h Forecast</div>
+          <h2>Prix juste &amp; Part vite</h2>
+          <p class="lead">Estimate an item's clearing price (<strong>Prix juste ¥</strong>) and 72-hour sale probability (<strong>Part vite</strong>) compared directly to the <strong>Baseline Publique</strong>.</p>
 
           <div class="chips-label">Quick Presets</div>
           <div class="chips">
-            <button type="button" class="chip" onclick="presetEst('Comme des Garcons', 'Outerwear', 'good', 'M')">CdG Jacket · M</button>
-            <button type="button" class="chip" onclick="presetEst('Kapital', 'Bottoms', 'good', 'W32')">Kapital Denim · W32</button>
-            <button type="button" class="chip" onclick="presetEst('Visvim', 'Outerwear', 'like_new', '2')">Visvim Coat · Size 2</button>
+            <button type="button" class="chip" onclick="presetEst('Comme des Garcons', 'Outerwear', 'good', 'M', '28000')">CdG Jacket · ¥28,000</button>
+            <button type="button" class="chip" onclick="presetEst('Kapital', 'Bottoms', 'good', 'W32', '24000')">Kapital Denim · ¥24,000</button>
+            <button type="button" class="chip" onclick="presetEst('Visvim', 'Outerwear', 'like_new', '2', '89000')">Visvim Coat · ¥89,000</button>
           </div>
 
           <div class="row-2">
@@ -562,50 +616,59 @@ def render_dashboard_html(
               <input id="est-size" type="text" value="M" placeholder="M, L, 2, W32" />
             </div>
           </div>
-          <div class="field">
-            <label for="est-title">Title / Notes (optional)</label>
-            <input id="est-title" type="text" value="" placeholder="Auto-generated if left blank" />
+          <div class="row-2">
+            <div class="field">
+              <label for="est-listed-price">Listed Price ¥ (optional)</label>
+              <input id="est-listed-price" type="number" min="100" step="100" value="28000" placeholder="e.g. 28000" />
+            </div>
+            <div class="field">
+              <label for="est-title">Title / Notes (optional)</label>
+              <input id="est-title" type="text" value="" placeholder="Auto-generated if blank" />
+            </div>
           </div>
-          <button id="btn-est" class="btn-primary" type="button" onclick="runEstimate()">Predict Fair Price (JPY)</button>
+          <button id="btn-est" class="btn-primary" type="button" onclick="runEstimate()">Predict Prix juste &amp; 72h Velocity</button>
         </div>
 
         <div class="card">
           <div id="est-results">
-            <div class="empty">Choose criteria on the left or click a quick preset to run the oracle.</div>
+            <div class="empty">Choose criteria on the left or click a quick preset to forecast <strong>Prix juste (¥)</strong> and <strong>Part vite (% vente sous 72 h)</strong>.</div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- TAB 3: BITTENSOR AUDIT & VISION -->
+    <!-- TAB 3: COMMIT-REVEAL 72H & AUDIT -->
     <section id="tab-audit" class="panel">
       <div class="card">
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:16px; margin-bottom:20px;">
           <div>
-            <div class="eyebrow">Incentive Proof &amp; Deterministic Audit</div>
-            <h2 style="margin-bottom:4px;">Live 4-Miner Competition &amp; Zero-Mismatch Replay</h2>
-            <p class="lead" style="margin:0;">Every round assigns unique per-miner challenges (blocking copycats) and replays scores via <code>rescore.py</code>.</p>
+            <div class="eyebrow">Incentive Proof · Commit-Reveal 72h + Beat-the-Baseline</div>
+            <h2 style="margin-bottom:4px;">4-Miner Competition &amp; Zero-Mismatch Replay</h2>
+            <p class="lead" style="margin:0;">All miners commit salted SHA-256 predictions on the same validator-signed cohort. Lazy baselines, copycats, and tampered reveals score <code>0.0</code>, verified deterministically via <code>rescore.py</code>.</p>
           </div>
-          <button id="btn-run-round" class="btn-secondary" type="button" onclick="runFreshRound()">Run Fresh Demo Round</button>
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <span id="audit-origin-badge" class="badge {origin_class}"><span class="badge-dot"></span>{html.escape(origin_label)}</span>
+            <button id="btn-run-round" class="btn-secondary" type="button" onclick="runFreshRound()">Run Fresh V2 Round</button>
+          </div>
         </div>
         <div id="audit-body"><div class="empty">Loading audit state…</div></div>
       </div>
 
       <div class="story-grid">
         <div class="story-box">
-          <div class="eyebrow">01 · Origin</div>
-          <h3>Why I Built This (Mekke.co)</h3>
-          <p>Second-hand buyers waste hours jumping between Mercari, Vinted, Grailed, and Yahoo Auctions. Mekke aggregates fragmented resale markets into one verified index with real sold-price transparency.</p>
+          <div class="eyebrow">01 · Origin (Mekke.co)</div>
+          <h3>Pre-Existing Product, New Predictive Layer</h3>
+          <p><strong>Mekke.co</strong> aggregates Japanese secondhand fashion and maintains historical <code>listing_lifecycle</code> snapshots in Neon Postgres. Read-only calibration turns that history into our transparent <code>PublicBaseline</code>.</p>
         </div>
         <div class="story-box">
           <div class="eyebrow">02 · Bittensor Edge</div>
-          <h3>Why Decentralized Miners?</h3>
-          <p>Centralized scrapers get IP-blocked and cannot scale across every language and brand taxonomy. Bittensor pays honest, geo-distributed miners TAO while validators spot-check claims and slash liars to <code>0.0</code>.</p>
+          <h3>Paid to Predict, Not to Scrape</h3>
+          <p><strong>We do not pay miners to scrape.</strong> Anyone can run a scraper; Bittensor rewards open model competition on <strong>72-hour sale probabilities &amp; clearing prices</strong>—paying <strong>only</strong> miners who strictly beat <code>PublicBaseline</code> on sealed SHA-256 commits.</p>
         </div>
         <div class="story-box">
-          <div class="eyebrow">03 · Expansion</div>
-          <h3>Beyond Fashion</h3>
-          <p>Mercari fashion is our proving ground. The same verified liquidity + price oracle generalizes to <strong>watches, automobiles, and real estate</strong>—giving primary-market brands &amp; OEMs real-time secondary demand signals.</p>
+          <div class="eyebrow">03 · Audit &amp; Expansion</div>
+          <h3>0 Mismatches &amp; Multi-Asset Ready</h3>
+          <p>Every <code>forecast_v2</code> round is replayed by <code>rescore.py</code> with <code>0 mismatches</code>. The exact same <code>ForecastChallenge</code> / <code>ItemOutcome</code> loop generalizes to luxury watches, automotive depreciation, and real estate.</p>
         </div>
       </div>
     </section>
@@ -614,6 +677,26 @@ def render_dashboard_html(
   <script>
     const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[c]));
     const fmtYen = (n) => (n === null || n === undefined) ? "—" : `¥${{Number(n).toLocaleString("en-US")}}`;
+    const fmtPct = (p, digits = 1) => (p === null || p === undefined) ? "—" : `${{(Number(p) * 100).toFixed(digits)}}%`;
+    const fmtSkill = (v) => (v === null || v === undefined) ? "—" : `${{Number(v) >= 0 ? "+" : ""}}${{(Number(v) * 100).toFixed(1)}}%`;
+
+    function originDisplay(origin) {{
+      if (origin === "neon_production") return {{ label: "Neon Production History", cls: "badge-live", pillCls: "st-sale" }};
+      if (origin === "prospective_live") return {{ label: "Prospective Live", cls: "badge-live", pillCls: "st-sale" }};
+      if (origin === "live_mercari") return {{ label: "Live Mercari Japan", cls: "badge-live", pillCls: "st-sale" }};
+      return {{ label: "Synthetic Simulation (Offline)", cls: "badge-warn", pillCls: "st-warn" }};
+    }}
+
+    function updateOriginBadges(origin) {{
+      const info = originDisplay(origin);
+      ["origin-badge", "audit-origin-badge"].forEach((id) => {{
+        const el = document.getElementById(id);
+        if (el) {{
+          el.className = `badge ${{info.cls}}`;
+          el.innerHTML = `<span class="badge-dot"></span>${{esc(info.label)}}`;
+        }}
+      }});
+    }}
 
     document.querySelectorAll(".tab-btn").forEach((btn) => {{
       btn.addEventListener("click", () => {{
@@ -630,13 +713,50 @@ def render_dashboard_html(
       runSearch();
     }}
 
-    function presetEst(brand, cat, cond, size) {{
+    function presetEst(brand, cat, cond, size, listedPrice) {{
       document.getElementById("est-brand").value = brand;
       document.getElementById("est-category").value = cat;
       document.getElementById("est-condition").value = cond;
       document.getElementById("est-size").value = size;
+      document.getElementById("est-listed-price").value = listedPrice || "";
       document.getElementById("est-title").value = "";
       runEstimate();
+    }}
+
+    async function loadBaselineStats() {{
+      const box = document.getElementById("baseline-stats-box");
+      try {{
+        const res = await fetch("/baseline/stats");
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail || `HTTP ${{res.status}}`);
+        updateOriginBadges(d.data_origin);
+        const h = d.history || {{}};
+        const rows = (d.top_brands || []).slice(0, 6).map((b) => `
+          <tr>
+            <td><strong>${{esc(b.brand)}}</strong></td>
+            <td>${{fmtPct(b.sale_rate_72h)}}</td>
+            <td>${{fmtYen(b.median_price_jpy)}}</td>
+            <td>${{b.sold_72h}} / ${{b.total}}</td>
+          </tr>
+        `).join("");
+
+        box.innerHTML = `
+          <div class="kpi-grid">
+            <div class="kpi"><div class="kpi-label">Neon History</div><div class="kpi-val">${{h.neon_production_items ?? 0}}</div></div>
+            <div class="kpi"><div class="kpi-label">Synthetic Items</div><div class="kpi-val">${{h.synthetic_items ?? 0}}</div></div>
+            <div class="kpi"><div class="kpi-label">Global 72h Rate</div><div class="kpi-val">${{fmtPct(d.global_sale_rate_72h)}}</div></div>
+            <div class="kpi"><div class="kpi-label">Global Median</div><div class="kpi-val">${{fmtYen(d.global_median_price_jpy)}}</div></div>
+          </div>
+          ${{rows ? `
+            <table class="brand-table">
+              <thead><tr><th>Brand</th><th>72h Sell Rate</th><th>Median Price</th><th>Sample (Sold/Total)</th></tr></thead>
+              <tbody>${{rows}}</tbody>
+            </table>
+          ` : `<div class="empty">No brand buckets available.</div>`}}
+        `;
+      }} catch (err) {{
+        box.innerHTML = `<div class="empty">Baseline stats error: ${{esc(err.message)}}</div>`;
+      }}
     }}
 
     async function runSearch() {{
@@ -675,7 +795,7 @@ def render_dashboard_html(
           <div class="kpi-grid">
             <div class="kpi"><div class="kpi-label">Listings</div><div class="kpi-val">${{m.total_listings ?? 0}}</div></div>
             <div class="kpi"><div class="kpi-label">Median Price</div><div class="kpi-val">${{fmtYen(m.median_price_jpy)}}</div></div>
-            <div class="kpi"><div class="kpi-label">Sell-Through</div><div class="kpi-val">${{soldPct}}%</div></div>
+            <div class="kpi"><div class="kpi-label">Catalog Sold %</div><div class="kpi-val">${{soldPct}}%</div></div>
             <div class="kpi"><div class="kpi-label">Range</div><div class="kpi-val" style="font-size:14px;">${{fmtYen(m.min_price_jpy)}} – ${{fmtYen(m.max_price_jpy)}}</div></div>
           </div>
           <div class="bar-box">
@@ -688,7 +808,7 @@ def render_dashboard_html(
         out.innerHTML = `<div class="empty">Search error: ${{esc(err.message)}}</div>`;
       }} finally {{
         btn.disabled = false;
-        btn.textContent = "Fetch Verified Listings";
+        btn.textContent = "Fetch Market Listings";
       }}
     }}
 
@@ -696,24 +816,38 @@ def render_dashboard_html(
       const btn = document.getElementById("btn-est");
       const out = document.getElementById("est-results");
       btn.disabled = true;
-      btn.textContent = "Estimating…";
+      btn.textContent = "Forecasting…";
       try {{
         const titleVal = document.getElementById("est-title").value.trim();
         const sizeVal = document.getElementById("est-size").value.trim();
-        const res = await fetch("/resale/estimate", {{
+        const priceRaw = document.getElementById("est-listed-price").value.trim();
+        const payload = {{
+          title: titleVal || null,
+          brand: document.getElementById("est-brand").value,
+          category: document.getElementById("est-category").value,
+          condition: document.getElementById("est-condition").value,
+          size: sizeVal || null
+        }};
+        if (priceRaw && Number(priceRaw) > 0) {{
+          payload.listed_price_jpy = Number(priceRaw);
+        }}
+        const res = await fetch("/resale/predict", {{
           method: "POST",
           headers: {{ "Content-Type": "application/json" }},
-          body: JSON.stringify({{
-            title: titleVal || null,
-            brand: document.getElementById("est-brand").value,
-            category: document.getElementById("est-category").value,
-            condition: document.getElementById("est-condition").value,
-            size: sizeVal || null
-          }})
+          body: JSON.stringify(payload)
         }});
         const d = await res.json();
         if (!res.ok) throw new Error(d.detail || `HTTP ${{res.status}}`);
+
+        const fairPrice = d.fair_price_jpy ?? d.predicted_price_jpy;
+        const basePrice = d.baseline_price_jpy;
+        const probPct = Math.round((d.sale_prob_72h || 0) * 100);
+        const baseProbPct = Math.round((d.baseline_sale_prob_72h || 0) * 100);
+        const deltaPts = ((d.sale_prob_72h - d.baseline_sale_prob_72h) * 100).toFixed(1);
+        const deltaLabel = Number(deltaPts) >= 0 ? `+${{deltaPts}} pts vs Baseline` : `${{deltaPts}} pts vs Baseline`;
+        const originInfo = originDisplay(d.data_origin);
         const confPct = Math.round((d.confidence || 0) * 100);
+
         const compsHtml = (d.comparables || []).map((it) => `
           <div class="listing-item">
             <div>
@@ -728,25 +862,43 @@ def render_dashboard_html(
         `).join("");
 
         out.innerHTML = `
-          <div class="oracle-hero">
-            <div>
-              <div class="eyebrow">Predicted Fair Resale Price</div>
-              <div class="oracle-price">${{fmtYen(d.predicted_price_jpy)}}</div>
-              <div class="listing-meta" style="margin-top:4px;">Item: <strong>${{esc(d.synthesized_title)}}</strong> · Method: <span class="mono">${{esc(d.pricing_method)}}</span></div>
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:14px;">
+            <div class="listing-meta">Item: <strong>${{esc(d.synthesized_title)}}</strong> · Method: <span class="mono">${{esc(d.pricing_method)}}</span></div>
+            <span class="status-pill ${{originInfo.pillCls}}">${{esc(originInfo.label)}}</span>
+          </div>
+
+          <div class="forecast-hero-grid">
+            <div class="forecast-box">
+              <div class="eyebrow">Prix juste (¥) · Fair Clearing Price</div>
+              <div class="oracle-price">${{fmtYen(fairPrice)}}</div>
+              <div class="listing-meta">Confidence ${{confPct}}% (${{d.comparable_count ?? 0}} comparables)</div>
+              <div class="vs-baseline">
+                <span>Baseline Publique: <strong>${{fmtYen(basePrice)}}</strong></span>
+                <span class="mono">${{esc(d.source)}}</span>
+              </div>
             </div>
-            <div style="min-width:170px;">
-              <div class="bar-head"><span>Confidence</span><strong>${{confPct}}%</strong></div>
-              <div class="bar-track"><div class="bar-fill" style="width:${{confPct}}%"></div></div>
-              <div class="listing-meta" style="margin-top:6px;">${{d.comparable_count ?? 0}} comparables · <span class="mono">${{esc(d.source)}}</span></div>
+
+            <div class="forecast-box">
+              <div class="eyebrow">Part vite (% vente sous 72 h)</div>
+              <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+                <div class="oracle-price">${{fmtPct(d.sale_prob_72h)}}</div>
+                <span class="status-pill ${{d.sells_fast ? "st-sale" : "st-sold"}}">${{d.sells_fast ? "PART VITE · Sells Fast" : "Standard Velocity"}}</span>
+              </div>
+              <div class="bar-track" style="margin-top:8px;"><div class="bar-fill" style="width:${{probPct}}%"></div></div>
+              <div class="vs-baseline">
+                <span>Baseline Publique: <strong>${{baseProbPct}}%</strong></span>
+                <span><strong>${{esc(deltaLabel)}}</strong></span>
+              </div>
             </div>
           </div>
+
           ${{compsHtml ? `<div class="chips-label">Comparable Listings Used</div><div class="listing-list">${{compsHtml}}</div>` : `<div class="empty">No comparables found; brand prior used.</div>`}}
         `;
       }} catch (err) {{
-        out.innerHTML = `<div class="empty">Estimate error: ${{esc(err.message)}}</div>`;
+        out.innerHTML = `<div class="empty">Forecast error: ${{esc(err.message)}}</div>`;
       }} finally {{
         btn.disabled = false;
-        btn.textContent = "Predict Fair Price (JPY)";
+        btn.textContent = "Predict Prix juste & 72h Velocity";
       }}
     }}
 
@@ -756,17 +908,61 @@ def render_dashboard_html(
       if (!d.found) {{
         badge.className = "badge";
         badge.innerHTML = `<span class="badge-dot"></span>Audit: no logs yet`;
-        body.innerHTML = `<div class="empty">${{esc(d.message)}} Click <strong>Run Fresh Demo Round</strong> above to generate one now.</div>`;
+        body.innerHTML = `<div class="empty">${{esc(d.message)}} Click <strong>Run Fresh V2 Round</strong> above to execute a Commit-Reveal 72h round now.</div>`;
         return;
       }}
+
       const ok = d.mismatches === 0;
       badge.className = `badge ${{ok ? "badge-live" : "badge-fail"}}`;
       badge.innerHTML = `<span class="badge-dot"></span>Audit: ${{d.mismatches}} mismatches`;
-      const miners = (d.latest_round && d.latest_round.miners) || [];
+
+      const round = d.latest_round || {{}};
+      const schemaVer = d.schema_version || round.schema_version || "v1";
+      const dataOrigin = d.data_origin || round.data_origin || "synthetic_simulation";
+      updateOriginBadges(dataOrigin);
+      const originInfo = originDisplay(dataOrigin);
+      const miners = round.miners || [];
+
       const rows = miners.map((m) => {{
         const pct = Math.round((m.score || 0) * 100);
         const wPct = Math.round((m.weight || 0) * 100);
-        const barCls = !m.passed_gates || m.score === 0 ? "score-fill-zero" : (m.score >= 0.7 ? "score-fill-good" : "score-fill-weak");
+        const barCls = !m.passed_gates || m.score === 0 ? "score-fill-zero" : (m.score >= 0.35 ? "score-fill-good" : "score-fill-weak");
+
+        if (schemaVer === "forecast_v2") {{
+          const hk = m.miner_hotkey || m.url || "-";
+          const shortHk = hk.length > 18 ? `${{hk.slice(0, 8)}}…${{hk.slice(-6)}}` : hk;
+          const modeLabel = (m.mode || "miner").toUpperCase();
+          const beatBadge = m.beat_baseline
+            ? `<span class="status-pill st-sale">BEAT BASELINE</span>`
+            : `<span class="status-pill st-fail">0.0 (${{esc(m.gate_failure_reason || "gate_failed")}})</span>`;
+          const commitText = m.commitment_verified === true
+            ? "Commit Verified"
+            : (m.commitment_verified === false ? "Commit Tampered" : "Commit Checked");
+          return `
+            <div class="miner-row">
+              <div class="miner-top">
+                <div>
+                  <span class="status-pill ${{m.beat_baseline ? "st-sale" : "st-sold"}}">${{esc(modeLabel)}}</span>
+                  <strong style="margin-left:6px;">UID ${{esc(m.uid ?? "-")}}</strong> ·
+                  <span class="mono" title="${{esc(hk)}}">${{esc(shortHk)}}</span>
+                </div>
+                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                  ${{beatBadge}}
+                  <span><strong>${{(m.score ?? 0).toFixed(3)}}</strong> score · <strong>${{wPct}}%</strong> weight</span>
+                </div>
+              </div>
+              <div class="score-track"><div class="${{barCls}}" style="width:${{pct}}%"></div></div>
+              <div class="listing-meta">
+                Brier Skill: <strong>${{fmtSkill(m.brier_skill)}}</strong> ·
+                Price Skill: <strong>${{fmtSkill(m.price_skill)}}</strong> ·
+                Combined Skill: <strong>${{fmtSkill(m.combined_skill)}}</strong> ·
+                ${{esc(commitText)}} ·
+                Latency: ${{m.latency_ms !== null && m.latency_ms !== undefined ? `${{m.latency_ms.toFixed(1)}} ms` : "—"}}
+              </div>
+            </div>
+          `;
+        }}
+
         const gateText = m.passed_gates ? "PASSED ALL GATES" : `SLASHED (${{m.gate_failure_reason || "gate_failed"}})`;
         return `
           <div class="miner-row">
@@ -780,6 +976,10 @@ def render_dashboard_html(
         `;
       }}).join("");
 
+      const cohortMeta = schemaVer === "forecast_v2"
+        ? `<div class="bar-box"><div class="bar-head"><span>Schema: <strong class="mono">${{esc(schemaVer)}}</strong> · Cohort: <span class="mono">${{esc(round.cohort_id || "-")}}</span> (${{round.cohort_size ?? 0}} items)</span><span class="status-pill ${{originInfo.pillCls}}">${{esc(originInfo.label)}}</span></div><div class="listing-meta">Snapshot SHA-256: <span class="mono">${{esc(round.snapshot_hash || "—")}}</span></div></div>`
+        : "";
+
       body.innerHTML = `
         <div class="kpi-grid">
           <div class="kpi"><div class="kpi-label">Replay Mismatches</div><div class="kpi-val">${{d.mismatches}}</div></div>
@@ -787,6 +987,7 @@ def render_dashboard_html(
           <div class="kpi"><div class="kpi-label">Evaluations</div><div class="kpi-val">${{d.miner_evals}}</div></div>
           <div class="kpi"><div class="kpi-label">Log File</div><div class="kpi-val mono" style="font-size:12px;word-break:break-all;">${{esc(d.file)}}</div></div>
         </div>
+        ${{cohortMeta}}
         ${{rows}}
       `;
     }}
@@ -803,7 +1004,7 @@ def render_dashboard_html(
     async function runFreshRound() {{
       const btn = document.getElementById("btn-run-round");
       btn.disabled = true;
-      btn.textContent = "Running 4-Miner Round…";
+      btn.textContent = "Running V2 Commit-Reveal…";
       try {{
         const res = await fetch("/audit/run", {{ method: "POST" }});
         renderAudit(await res.json());
@@ -811,10 +1012,11 @@ def render_dashboard_html(
         document.getElementById("audit-body").innerHTML = `<div class="empty">Round error: ${{esc(err.message)}}</div>`;
       }} finally {{
         btn.disabled = false;
-        btn.textContent = "Run Fresh Demo Round";
+        btn.textContent = "Run Fresh V2 Round";
       }}
     }}
 
+    loadBaselineStats();
     runSearch();
     loadAudit();
   </script>
