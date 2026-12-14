@@ -1075,3 +1075,15 @@ async def test_v2_gateway_predict_baseline_stats_audit_and_dashboard(tmp_path: P
             assert dashboard.status_code == 200
             assert "Prix juste" in dashboard.text
             assert "Part vite" in dashboard.text
+
+
+def test_validator_parse_args_v2_round_seed() -> None:
+    """Validator CLI parses --v2 and optional --round-seed cleanly."""
+    default_args = parse_args(["--v2"])
+    assert default_args.v2 is True
+    assert default_args.round_seed is None
+
+    seeded_args = parse_args(["--v2", "--round-seed", "42"])
+    assert seeded_args.v2 is True
+    assert seeded_args.round_seed == 42
+

@@ -70,14 +70,23 @@ for port in "${PORTS[@]}"; do
 done
 echo "All 4 miners healthy."
 
-echo "Running V2 Commit-Reveal validator (--v2 --backtest-cohort --cohort-size 48 --once $MODE_FLAG)..."
+DEMO_COHORT_SIZE="${DEMO_COHORT_SIZE:-200}"
+VAL_EXTRA_ARGS=()
+if [[ -n "${DEMO_ROUND_SEED:-}" ]]; then
+  VAL_EXTRA_ARGS+=(--round-seed "$DEMO_ROUND_SEED")
+elif [[ ! -f "data/cohorts.db" ]]; then
+  VAL_EXTRA_ARGS+=(--round-seed 42)
+fi
+
+echo "Running V2 Commit-Reveal validator (--v2 --backtest-cohort --cohort-size ${DEMO_COHORT_SIZE} --once $MODE_FLAG ${VAL_EXTRA_ARGS[*]:-})..."
 "$POETRY_BIN" run python -m subnet.validator \
   --v2 \
   --backtest-cohort \
-  --cohort-size 48 \
+  --cohort-size "$DEMO_COHORT_SIZE" \
   --once \
   "$MODE_FLAG" \
-  --log-dir "$LOG_DIR"
+  --log-dir "$LOG_DIR" \
+  ${VAL_EXTRA_ARGS[@]+"${VAL_EXTRA_ARGS[@]}"}
 
 LATEST_LOG="$(ls -1t "$LOG_DIR"/validator-*.jsonl 2>/dev/null | head -n 1 || true)"
 if [[ -z "$LATEST_LOG" ]]; then

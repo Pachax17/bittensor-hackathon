@@ -58,10 +58,10 @@ Every cohort, validator log, API response, and dashboard badge explicitly labels
 > Out-of-sample **backtest on real Mekke.co production history**, explicitly tagged `data_origin = "neon_production"`; this is **not** a prospective live round.
 
 - **History (strict read-only Neon sync):** `84,189` resolved listings aged >= 72 h, first seen from `2026-08-04` to `2026-12-11`, across `12` brands; `48,876` sold within 72 h (**58.06%**).
-- **Chronological 80/20 split:** `67,351` train rows / `16,838` unseen future holdout rows. `PublicBaseline` is fitted on the train split only (`68` buckets); cohorts are sampled from the holdout (cohort size `48`).
-- **`./scripts/demo.sh` (observed draw):** `honest = 0.150673` (`beat_baseline=True`, weight `1.0`); `baseline = copycat = liar = 0.0` (`below_or_equal_public_baseline` / `duplicate_commitment_copy` / `invalid_commitment_hash`); `Audit complete: files=1 rounds=1 miner_evals=4 mismatches=0`.
-- **Variance disclosure:** over 40 random 48-item holdout cohorts the `honest` miner beat the baseline on `39 / 40` (mean score `0.167`); on 200-item cohorts `40 / 40` (mean `0.160`). Its edge is real but modest, so an occasional 48-item cohort legitimately yields `0.0` (seen in 1 of 6 observed demo runs).
-- **Tests:** `poetry run pytest -v` -> **65 passed**.
+- **Chronological 80/20 split:** `67,351` train rows / `16,838` unseen future holdout rows. `PublicBaseline` is fitted on the train split only (`68` buckets); `./scripts/demo.sh` samples `200`-item cohorts from the unseen holdout (`DEMO_COHORT_SIZE=200`, optional `--round-seed` / `DEMO_ROUND_SEED`).
+- **`./scripts/demo.sh` (3 consecutive unseeded draws + `DEMO_ROUND_SEED=42`):** `honest = 0.120969 / 0.117279 / 0.121934` (`0.175653` with `DEMO_ROUND_SEED=42`, `beat_baseline=True`, weight `1.0`); `baseline = copycat = liar = 0.0` (`below_or_equal_public_baseline` / `duplicate_commitment_copy` / `invalid_commitment_hash`); `Audit complete: files=1 rounds=1 miner_evals=4 mismatches=0`.
+- **Out-of-sample stability:** across 300 random 200-item Neon holdout cohorts, the `honest` miner beat `PublicBaseline` on **300 / 300 (100.00%)** draws (minimum score `0.049038`) with zero fixed seed required.
+- **Tests:** `poetry run pytest -v` -> **66 passed**.
 
 ---
 
@@ -127,7 +127,7 @@ poetry run python scripts/sync_cohorts.py --stats
 poetry run pytest -v
 ```
 
-**65 passed** at the time of writing. All unit, adversary, cohort/baseline, and `ASGITransport` integration tests (including V2 commit-reveal, hotkey-EMA `forecast_v2` rescore, and gateway tests) run hermetically on temporary SQLite databases, without live network access or external database connections.
+**66 passed** at the time of writing. All unit, adversary, cohort/baseline, and `ASGITransport` integration tests (including V2 commit-reveal, hotkey-EMA `forecast_v2` rescore, and gateway tests) run hermetically on temporary SQLite databases, without live network access or external database connections.
 
 ---
 

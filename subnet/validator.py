@@ -1218,6 +1218,11 @@ async def run_validator(args: argparse.Namespace) -> Path:
                     cohort_size=args.cohort_size,
                     backtest_cohort=args.backtest_cohort,
                     offline_mode=offline_mode,
+                    round_seed=(
+                        (args.round_seed + round_id)
+                        if getattr(args, "round_seed", None) is not None
+                        else None
+                    ),
                     wallet=signing_wallet,
                     miner_hotkeys=round_miner_hotkeys,
                     miner_uids=round_miner_uids,
@@ -1267,6 +1272,11 @@ async def run_validator(args: argparse.Namespace) -> Path:
                     spot_check_sample_size=args.spot_check_k,
                     scoring_config=scoring_config,
                     offline_mode=offline_mode,
+                    round_seed=(
+                        (args.round_seed + round_id)
+                        if getattr(args, "round_seed", None) is not None
+                        else None
+                    ),
                     wallet=signing_wallet,
                     miner_hotkeys=round_miner_hotkeys,
                     miner_uids=round_miner_uids,
@@ -1380,6 +1390,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=int,
         default=48,
         help="Number of items per V2 forecast cohort (default: 48).",
+    )
+    parser.add_argument(
+        "--round-seed",
+        type=int,
+        default=None,
+        help="Optional deterministic seed for V2 forecast cohort sampling.",
     )
     parser.add_argument(
         "--db-path",

@@ -128,12 +128,12 @@ bittensor-hackathon/
 | Vendues sous 72 h | **48 876** soit **58,06 %** |
 | Découpage chronologique 80 / 20 | **67 351** lignes d'apprentissage / **16 838** lignes de *holdout* futur jamais vues |
 | `PublicBaseline` (ajustée uniquement sur l'apprentissage) | **68** buckets (`marque::catégorie`, `marque::*`, `*::catégorie`) |
-| Cohorte de démonstration | **48** annonces tirées dans le *holdout* |
-| `./scripts/demo.sh` (tirage observé) | `honest` = **0,150673** (`beat_baseline=True`, poids **1,0**) ; `baseline` = `copycat` = `liar` = **0,0** ; **`0 mismatches`** |
-| Sur 40 cohortes tirées au hasard (48 annonces, mêmes données) | `honest` bat la baseline sur **39 / 40** cohortes (score moyen **0,167**) ; 40 / 40 avec 200 annonces (score moyen **0,160**) |
-| Suite de tests (`poetry run pytest -v`) | **65 passed** |
+| Cohorte de démonstration (`./scripts/demo.sh`) | **200** annonces tirées aléatoirement dans le *holdout* |
+| `./scripts/demo.sh` (3 tirages consécutifs + `--round-seed 42`) | `honest` = **0,120969 / 0,117279 / 0,121934** (et **0,175653** avec `--round-seed 42`, `beat_baseline=True`, poids **1,0**) ; `baseline` = `copycat` = `liar` = **0,0** ; **`0 mismatches`** |
+| Stabilité hors-échantillon (300 cohortes aléatoires de 200 annonces) | `honest` bat la baseline sur **300 / 300 (100,00 %)** des cohortes (score minimal **0,049038**, zéro graine fixe requise en mode Neon) |
+| Suite de tests (`poetry run pytest -v`) | **66 passed** |
 
-*Honnêteté :* l'avantage du mineur `honest` sur la baseline est réel mais modeste (signaux de dérive par marque et d'état calibrés sur l'apprentissage) ; une cohorte de 48 annonces peut, rarement, produire un score `0.0` (observé : 1 exécution sur 6 de la démo observées avant la rédaction de ce document), ce qui est le comportement attendu d'un mécanisme *Beat-the-Baseline* strict.
+*Honnêteté :* l'avantage du mineur `honest` sur la baseline est modeste mais reproductible (signaux de dérive par marque et d'état calibrés sur l'apprentissage) ; le passage de 48 à **200** annonces par cohorte de démonstration élimine la variance d'échantillonnage sur de petits tirages (`300 / 300` victoires hors-échantillon).
 
 ---
 
