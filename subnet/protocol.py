@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional, Sequence
 
 import bittensor as bt
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -97,6 +99,42 @@ class ItemCondition(str, Enum):
     UNKNOWN = "unknown"
 
 
+def _validate_mercari_item_id(value: str) -> str:
+    """Ensure item_id matches regular Mercari format (^m\\d{11}$)."""
+    cleaned = value.strip()
+    if not ITEM_ID_PATTERN.match(cleaned):
+        raise ValueError(f"Invalid Mercari item_id '{value}': expected ^m\\d{{11}}$")
+    return cleaned
+
+
+def _validate_non_empty_text(value: str) -> str:
+    """Strip and reject whitespace-only strings."""
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Field must not be empty or whitespace-only.")
+    return cleaned
+
+
+def _normalize_canonical_url(item_id: str, url: str) -> str:
+    """Validate and return the canonical Mercari item URL for item_id."""
+    expected_url = MERCARI_URL_TEMPLATE.format(item_id=item_id)
+    if url.rstrip("/") != expected_url:
+        raise ValueError(
+            f"URL '{url}' does not match canonical URL '{expected_url}'"
+        )
+    return expected_url
+
+
+def _blank_to_none(value: Optional[str]) -> Optional[str]:
+    """Strip optional text fields; treat empty/whitespace-only strings as None."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    return value
+
+
 class MercariListing(BaseModel):
     """Normalized Mercari Japan listing returned by miners in Task 1."""
 
@@ -119,29 +157,18 @@ class MercariListing(BaseModel):
     @classmethod
     def validate_item_id(cls, value: str) -> str:
         """Ensure item_id matches regular Mercari format (^m\\d{11}$)."""
-        cleaned = value.strip()
-        if not ITEM_ID_PATTERN.match(cleaned):
-            raise ValueError(f"Invalid Mercari item_id '{value}': expected ^m\\d{{11}}$")
-        return cleaned
+        return _validate_mercari_item_id(value)
 
     @field_validator("title", "brand", "category")
     @classmethod
     def validate_non_empty_text(cls, value: str) -> str:
         """Strip and reject whitespace-only strings."""
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("Field must not be empty or whitespace-only.")
-        return cleaned
+        return _validate_non_empty_text(value)
 
     @model_validator(mode="after")
     def validate_canonical_url(self) -> "MercariListing":
         """Ensure url matches the canonical Mercari item URL for item_id."""
-        expected_url = MERCARI_URL_TEMPLATE.format(item_id=self.item_id)
-        if self.url.rstrip("/") != expected_url:
-            raise ValueError(
-                f"URL '{self.url}' does not match canonical URL '{expected_url}'"
-            )
-        self.url = expected_url
+        self.url = _normalize_canonical_url(self.item_id, self.url)
         return self
 
 
@@ -164,12 +191,7 @@ class MaskedSoldListing(BaseModel):
     @classmethod
     def blank_to_none(cls, value: Optional[str]) -> Optional[str]:
         """Strip optional text fields; treat empty/whitespace-only strings as None."""
-        if value is None:
-            return None
-        if isinstance(value, str):
-            cleaned = value.strip()
-            return cleaned or None
-        return value
+        return _blank_to_none(value)
 
 
 class ResaleIntelligenceSynapse(SynapseBase):
@@ -217,3 +239,180 @@ class ResaleIntelligenceSynapse(SynapseBase):
     def deserialize(self) -> "ResaleIntelligenceSynapse":
         """Return the validated synapse instance for validator consumption."""
         return self
+
+
+# ---------------------------------------------------------------------------
+# V2 Prospective 72-Hour Forecast + Commit-Reveal Protocol
+# ---------------------------------------------------------------------------
+
+
+class ForecastItem(BaseModel):
+    """Frozen Mercari listing snapshot in a V2 72-hour forecast cohort."""
+
+    item_id: str = Field(..., description="Regular Mercari item ID matching ^m\\d{11}$.")
+    url: str = Field(..., description="Canonical Mercari item URL.")
+    title: str = Field(..., min_length=1, description="Listing title.")
+    brand: str = Field(..., min_length=1, description="Normalized brand name.")
+    category: str = Field(..., min_length=1, description="Normalized category name.")
+    condition: ItemCondition = Field(default=ItemCondition.UNKNOWN)
+    size: Optional[str] = Field(default=None, description="Optional extracted size.")
+    listed_price_jpy: int = Field(..., gt=0, description="Listed price at snapshot time in JPY.")
+    snapshot_timestamp: int = Field(..., ge=0, description="Snapshot Unix timestamp (seconds).")
+
+    @model_validator(mode="before")
+    @classmethod
+    def fill_default_canonical_url(cls, data: Any) -> Any:
+        """Populate canonical URL only when url is omitted or None."""
+        if isinstance(data, dict) and data.get("url") is None and isinstance(data.get("item_id"), str):
+            cleaned_id = data["item_id"].strip()
+            if ITEM_ID_PATTERN.match(cleaned_id):
+                copied = dict(data)
+                copied["url"] = MERCARI_URL_TEMPLATE.format(item_id=cleaned_id)
+                return copied
+        return data
+
+    @field_validator("item_id")
+    @classmethod
+    def validate_item_id(cls, value: str) -> str:
+        """Ensure item_id matches regular Mercari format (^m\\d{11}$)."""
+        return _validate_mercari_item_id(value)
+
+    @field_validator("title", "brand", "category")
+    @classmethod
+    def validate_non_empty_text(cls, value: str) -> str:
+        """Strip and reject whitespace-only strings."""
+        return _validate_non_empty_text(value)
+
+    @field_validator("size", mode="before")
+    @classmethod
+    def normalize_size(cls, value: Optional[str]) -> Optional[str]:
+        """Strip optional size; convert blank strings to None."""
+        return _blank_to_none(value)
+
+    @model_validator(mode="after")
+    def validate_canonical_url(self) -> "ForecastItem":
+        """Ensure url matches the canonical Mercari item URL for item_id."""
+        self.url = _normalize_canonical_url(self.item_id, self.url)
+        return self
+
+
+def compute_snapshot_hash(items: Sequence[ForecastItem]) -> str:
+    """Compute SHA-256 hex digest over canonical JSON of items sorted by item_id."""
+    sorted_items = sorted(items, key=lambda item: item.item_id)
+    payload = [item.model_dump(mode="json") for item in sorted_items]
+    canonical_json = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+
+class ForecastChallenge(BaseModel):
+    """Frozen cohort challenge dispatched by a validator for 72-hour forecasting."""
+
+    cohort_id: str = Field(..., min_length=1)
+    created_at: int = Field(..., ge=0)
+    horizon_hours: float = Field(default=72.0, gt=0.0)
+    items: list[ForecastItem] = Field(default_factory=list)
+    snapshot_hash: str = Field(..., min_length=1)
+    validator_hotkey: Optional[str] = None
+    validator_signature: Optional[str] = None
+    data_origin: str = Field(default="prospective_live")
+
+    @field_validator("cohort_id", "snapshot_hash", "data_origin")
+    @classmethod
+    def validate_required_text(cls, value: str) -> str:
+        """Strip and reject whitespace-only strings."""
+        return _validate_non_empty_text(value)
+
+
+class ItemForecast(BaseModel):
+    """Single item 72-hour sale probability and clearing price forecast."""
+
+    item_id: str = Field(..., min_length=1)
+    sale_prob_72h: float = Field(..., ge=0.0, le=1.0)
+    predicted_price_jpy: int = Field(..., gt=0)
+
+    @field_validator("item_id")
+    @classmethod
+    def validate_item_id_text(cls, value: str) -> str:
+        """Strip and reject whitespace-only item_id."""
+        return _validate_non_empty_text(value)
+
+
+def compute_commitment_hash(
+    cohort_id: str,
+    miner_hotkey: str,
+    salt: str,
+    forecasts: Sequence[ItemForecast],
+) -> str:
+    """Compute SHA-256 hex commitment over sorted forecasts with normalized probabilities."""
+    sorted_forecasts = sorted(forecasts, key=lambda f: f.item_id)
+    payload = [
+        {
+            "item_id": f.item_id,
+            "predicted_price_jpy": int(f.predicted_price_jpy),
+            "sale_prob_72h": round(float(f.sale_prob_72h), 6) + 0.0,
+        }
+        for f in sorted_forecasts
+    ]
+    canonical_sorted_forecasts_json = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    preimage = f"{cohort_id}|{miner_hotkey}|{salt}|{canonical_sorted_forecasts_json}"
+    return hashlib.sha256(preimage.encode("utf-8")).hexdigest()
+
+
+class ForecastCommitRequest(SynapseBase):
+    """Commit-phase request containing the frozen cohort challenge."""
+
+    challenge: ForecastChallenge
+    miner_hotkey: Optional[str] = None
+
+
+class ForecastCommitResponse(SynapseBase):
+    """Commit-phase response containing the miner's salted commitment hash."""
+
+    cohort_id: str = Field(..., min_length=1)
+    miner_hotkey: str = Field(..., min_length=1)
+    commitment_hash: str = Field(..., min_length=1)
+    committed_at: Optional[int] = Field(default=None, ge=0)
+    miner_signature: Optional[str] = None
+
+
+class ForecastRevealRequest(SynapseBase):
+    """Reveal-phase request asking the miner to reveal salt and forecasts."""
+
+    cohort_id: str = Field(..., min_length=1)
+    commitment_hash: Optional[str] = None
+    snapshot_hash: Optional[str] = None
+
+
+class ForecastRevealResponse(SynapseBase):
+    """Reveal-phase response containing the miner's salt and forecast vector."""
+
+    cohort_id: str = Field(..., min_length=1)
+    miner_hotkey: str = Field(..., min_length=1)
+    salt: str = Field(..., min_length=1)
+    forecasts: list[ItemForecast] = Field(default_factory=list)
+
+
+class ItemOutcome(BaseModel):
+    """Resolved 72-hour market outcome for a cohort item."""
+
+    item_id: str = Field(..., min_length=1)
+    sold_within_horizon: bool
+    clearing_price_jpy: int = Field(..., gt=0)
+    resolved_at: int = Field(..., ge=0)
+    resolution_error: bool = False
+
+    @field_validator("item_id")
+    @classmethod
+    def validate_item_id_text(cls, value: str) -> str:
+        """Strip and reject whitespace-only item_id."""
+        return _validate_non_empty_text(value)

@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Mapping, Optional
+from typing import Callable, Mapping, Optional, Sequence
 import unicodedata
 
 from pydantic import BaseModel, Field
 
 from subnet.mercari import SpotCheckResult, parse_item_id
-from subnet.protocol import MercariListing, ResaleIntelligenceSynapse
+from subnet.protocol import (
+    ForecastChallenge,
+    ItemForecast,
+    ItemOutcome,
+    MercariListing,
+    ResaleIntelligenceSynapse,
+    compute_commitment_hash,
+)
 
 _GENERIC_UNKNOWN_BRANDS = frozenset(
     {
@@ -454,3 +461,307 @@ def score_response(
         completeness_score=round(completeness, 6),
         task2_relative_error=rel_error,
     )
+
+
+# ---------------------------------------------------------------------------
+# V2 Commit-Reveal + Beat-the-Baseline Forecast Scoring
+# ---------------------------------------------------------------------------
+
+
+class MinerForecastSubmission(BaseModel):
+    """Miner commit+reveal submission bundle for a V2 forecast cohort."""
+
+    miner_hotkey: str = Field(..., min_length=1)
+    commitment_hash: Optional[str] = None
+    committed_at: Optional[int] = Field(default=None, ge=0)
+    salt: Optional[str] = None
+    forecasts: list[ItemForecast] = Field(default_factory=list)
+
+
+class ForecastScoringConfig(BaseModel):
+    """Serializable V2 scoring parameters for deterministic replay."""
+
+    brier_weight: float = Field(default=0.65, ge=0.0)
+    price_weight: float = Field(default=0.35, ge=0.0)
+    max_price_rel_error_cap: float = Field(default=1.0, gt=0.0)
+    skill_scale: float = Field(default=2.0, gt=0.0)
+    price_mape_denominator_floor: float = Field(default=0.05, ge=1e-6)
+    require_positive_brier_skill: bool = Field(default=True)
+
+
+class ForecastScoringResult(BaseModel):
+    """Auditable V2 Commit-Reveal + Beat-the-Baseline scoring breakdown."""
+
+    miner_hotkey: str
+    score: float = Field(..., ge=0.0, le=1.0)
+    passed_gates: bool
+    beat_baseline: bool
+    gate_failure_reason: Optional[str] = None
+    brier_score: Optional[float] = None
+    baseline_brier_score: Optional[float] = None
+    brier_skill: Optional[float] = None
+    price_mape: Optional[float] = None
+    baseline_price_mape: Optional[float] = None
+    price_skill: Optional[float] = None
+    combined_skill: Optional[float] = None
+
+
+def _zero_forecast_result(
+    miner_hotkey: str,
+    reason: str,
+    *,
+    passed_gates: bool = False,
+) -> ForecastScoringResult:
+    return ForecastScoringResult(
+        miner_hotkey=miner_hotkey,
+        score=0.0,
+        passed_gates=passed_gates,
+        beat_baseline=False,
+        gate_failure_reason=reason,
+    )
+
+
+def _find_duplicate_copy_hotkeys(
+    submissions: Sequence[MinerForecastSubmission],
+    key_fn: Callable[[MinerForecastSubmission], Optional[object]],
+) -> set[str]:
+    """Return hotkeys that fail duplicate_commitment_copy for a shared key.
+
+    When >=2 distinct miner_hotkeys share the same non-None key, only the strictly
+    earliest committed_at survives; ties or any missing committed_at zero out all.
+    """
+    groups: dict[object, list[MinerForecastSubmission]] = {}
+    for sub in submissions:
+        key = key_fn(sub)
+        if key is None:
+            continue
+        groups.setdefault(key, []).append(sub)
+
+    flagged: set[str] = set()
+    for group in groups.values():
+        distinct_hotkeys = {sub.miner_hotkey for sub in group}
+        if len(distinct_hotkeys) < 2:
+            continue
+        if any(sub.committed_at is None for sub in group):
+            flagged.update(distinct_hotkeys)
+            continue
+        min_ts = min(sub.committed_at for sub in group if sub.committed_at is not None)
+        earliest_hotkeys = {
+            sub.miner_hotkey for sub in group if sub.committed_at == min_ts
+        }
+        if len(earliest_hotkeys) == 1:
+            survivor = next(iter(earliest_hotkeys))
+            flagged.update(distinct_hotkeys - {survivor})
+        else:
+            flagged.update(distinct_hotkeys)
+    return flagged
+
+
+def score_forecast_submissions(
+    challenge: ForecastChallenge,
+    submissions: Sequence[MinerForecastSubmission],
+    outcomes: Mapping[str, ItemOutcome],
+    baseline_estimates: Mapping[str, tuple[float, int]],
+    config: Optional[ForecastScoringConfig] = None,
+) -> dict[str, ForecastScoringResult]:
+    """Score V2 commit-reveal forecasts against resolved outcomes and public baseline."""
+    cfg = config or ForecastScoringConfig()
+    sorted_challenge_items = sorted(challenge.items, key=lambda item: item.item_id)
+    conclusive_items = [
+        item
+        for item in sorted_challenge_items
+        if item.item_id in outcomes and not outcomes[item.item_id].resolution_error
+    ]
+    conclusive_ids = {item.item_id for item in conclusive_items}
+
+    results: dict[str, ForecastScoringResult] = {}
+
+    # Gate 1: missing_commit
+    committed_subs: list[MinerForecastSubmission] = []
+    for sub in submissions:
+        if not (sub.commitment_hash and sub.commitment_hash.strip()):
+            results[sub.miner_hotkey] = _zero_forecast_result(
+                sub.miner_hotkey, "missing_commit"
+            )
+        else:
+            committed_subs.append(sub)
+
+    # Gate 2a: duplicate commitment_hash across distinct hotkeys
+    dup_hash_hotkeys = _find_duplicate_copy_hotkeys(
+        committed_subs,
+        lambda s: s.commitment_hash,
+    )
+
+    # Gates 2a / 3 / 4 / 5 per submission
+    gate_passed_subs: list[tuple[MinerForecastSubmission, dict[str, ItemForecast]]] = []
+    for sub in committed_subs:
+        if sub.miner_hotkey in dup_hash_hotkeys:
+            results[sub.miner_hotkey] = _zero_forecast_result(
+                sub.miner_hotkey, "duplicate_commitment_copy"
+            )
+            continue
+        if not (sub.salt and sub.salt.strip()) or not sub.forecasts:
+            results[sub.miner_hotkey] = _zero_forecast_result(
+                sub.miner_hotkey, "missing_reveal"
+            )
+            continue
+        expected_hash = compute_commitment_hash(
+            challenge.cohort_id,
+            sub.miner_hotkey,
+            sub.salt,
+            sub.forecasts,
+        )
+        if expected_hash != sub.commitment_hash:
+            results[sub.miner_hotkey] = _zero_forecast_result(
+                sub.miner_hotkey, "invalid_commitment_hash"
+            )
+            continue
+        forecast_by_id = {f.item_id: f for f in sub.forecasts}
+        if not conclusive_ids.issubset(forecast_by_id.keys()):
+            results[sub.miner_hotkey] = _zero_forecast_result(
+                sub.miner_hotkey, "incomplete_forecasts"
+            )
+            continue
+        gate_passed_subs.append((sub, forecast_by_id))
+
+    # Gate 2b: duplicate canonical forecast vector across distinct hotkeys
+    vector_by_hotkey: dict[str, tuple[tuple[str, float, int], ...]] = {}
+    for sub, forecast_by_id in gate_passed_subs:
+        vector_by_hotkey[sub.miner_hotkey] = tuple(
+            (
+                item.item_id,
+                round(float(forecast_by_id[item.item_id].sale_prob_72h), 6) + 0.0,
+                int(forecast_by_id[item.item_id].predicted_price_jpy),
+            )
+            for item in sorted_challenge_items
+            if item.item_id in forecast_by_id
+        )
+
+    dup_vector_hotkeys = _find_duplicate_copy_hotkeys(
+        [sub for sub, _ in gate_passed_subs],
+        lambda s: vector_by_hotkey.get(s.miner_hotkey),
+    )
+
+    surviving_subs: list[tuple[MinerForecastSubmission, dict[str, ItemForecast]]] = []
+    for sub, forecast_by_id in gate_passed_subs:
+        if sub.miner_hotkey in dup_vector_hotkeys:
+            results[sub.miner_hotkey] = _zero_forecast_result(
+                sub.miner_hotkey, "duplicate_commitment_copy"
+            )
+        else:
+            surviving_subs.append((sub, forecast_by_id))
+
+    if not conclusive_items:
+        for sub, _ in surviving_subs:
+            results[sub.miner_hotkey] = _zero_forecast_result(
+                sub.miner_hotkey, "no_conclusive_outcomes"
+            )
+        return results
+
+    for item in conclusive_items:
+        if item.item_id not in baseline_estimates:
+            raise ValueError(
+                f"Missing baseline estimate for conclusive item '{item.item_id}'"
+            )
+
+    sold_conclusive_items = [
+        item for item in conclusive_items if outcomes[item.item_id].sold_within_horizon
+    ]
+
+    brier_base = sum(
+        (
+            float(baseline_estimates[item.item_id][0])
+            - (1.0 if outcomes[item.item_id].sold_within_horizon else 0.0)
+        )
+        ** 2
+        for item in conclusive_items
+    ) / len(conclusive_items)
+
+    mape_base: Optional[float] = None
+    if sold_conclusive_items:
+        mape_base = sum(
+            min(
+                cfg.max_price_rel_error_cap,
+                abs(
+                    int(baseline_estimates[item.item_id][1])
+                    - outcomes[item.item_id].clearing_price_jpy
+                )
+                / outcomes[item.item_id].clearing_price_jpy,
+            )
+            for item in sold_conclusive_items
+        ) / len(sold_conclusive_items)
+
+    for sub, forecast_by_id in surviving_subs:
+        brier_miner = sum(
+            (
+                float(forecast_by_id[item.item_id].sale_prob_72h)
+                - (1.0 if outcomes[item.item_id].sold_within_horizon else 0.0)
+            )
+            ** 2
+            for item in conclusive_items
+        ) / len(conclusive_items)
+        brier_skill = (brier_base - brier_miner) / max(brier_base, 1e-6)
+
+        mape_miner: Optional[float] = None
+        price_skill: Optional[float] = None
+        if sold_conclusive_items and mape_base is not None:
+            mape_miner = sum(
+                min(
+                    cfg.max_price_rel_error_cap,
+                    abs(
+                        int(forecast_by_id[item.item_id].predicted_price_jpy)
+                        - outcomes[item.item_id].clearing_price_jpy
+                    )
+                    / outcomes[item.item_id].clearing_price_jpy,
+                )
+                for item in sold_conclusive_items
+            ) / len(sold_conclusive_items)
+            price_skill = (mape_base - mape_miner) / max(
+                mape_base, cfg.price_mape_denominator_floor
+            )
+            total_weight = cfg.brier_weight + cfg.price_weight
+            if total_weight <= 0.0:
+                combined_skill = 0.0
+            else:
+                combined_skill = (
+                    cfg.brier_weight * brier_skill + cfg.price_weight * price_skill
+                ) / total_weight
+        else:
+            combined_skill = brier_skill
+
+        beats_baseline = (combined_skill > 1e-9) and (
+            not cfg.require_positive_brier_skill or brier_skill > 1e-9
+        )
+        if not beats_baseline:
+            results[sub.miner_hotkey] = ForecastScoringResult(
+                miner_hotkey=sub.miner_hotkey,
+                score=0.0,
+                passed_gates=True,
+                beat_baseline=False,
+                gate_failure_reason="below_or_equal_public_baseline",
+                brier_score=brier_miner,
+                baseline_brier_score=brier_base,
+                brier_skill=brier_skill,
+                price_mape=mape_miner,
+                baseline_price_mape=mape_base,
+                price_skill=price_skill,
+                combined_skill=combined_skill,
+            )
+        else:
+            score = round(min(1.0, combined_skill * cfg.skill_scale), 6)
+            results[sub.miner_hotkey] = ForecastScoringResult(
+                miner_hotkey=sub.miner_hotkey,
+                score=score,
+                passed_gates=True,
+                beat_baseline=True,
+                gate_failure_reason=None,
+                brier_score=brier_miner,
+                baseline_brier_score=brier_base,
+                brier_skill=brier_skill,
+                price_mape=mape_miner,
+                baseline_price_mape=mape_base,
+                price_skill=price_skill,
+                combined_skill=combined_skill,
+            )
+
+    return results

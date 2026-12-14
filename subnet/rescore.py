@@ -4,13 +4,28 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Any, Optional
 
 from subnet.mercari import SpotCheckResult
-from subnet.protocol import ResaleIntelligenceSynapse
-from subnet.scoring import ScoringConfig, ScoringResult, score_response
+from subnet.protocol import (
+    ForecastChallenge,
+    ItemOutcome,
+    ResaleIntelligenceSynapse,
+    compute_commitment_hash,
+    compute_snapshot_hash,
+)
+from subnet.scoring import (
+    ForecastScoringConfig,
+    ForecastScoringResult,
+    MinerForecastSubmission,
+    ScoringConfig,
+    ScoringResult,
+    score_forecast_submissions,
+    score_response,
+)
 from subnet.validator import normalize_weights, update_ema_scores
 
 AUDIT_FIELDS = (
@@ -25,12 +40,188 @@ AUDIT_FIELDS = (
     "task2_relative_error",
 )
 
+FORECAST_V2_AUDIT_FIELDS = (
+    "miner_hotkey",
+    "score",
+    "passed_gates",
+    "beat_baseline",
+    "gate_failure_reason",
+    "brier_score",
+    "baseline_brier_score",
+    "brier_skill",
+    "price_mape",
+    "baseline_price_mape",
+    "price_skill",
+    "combined_skill",
+)
+
+
+def _values_differ(expected: Any, replayed: Any) -> bool:
+    if isinstance(expected, float) and isinstance(replayed, float):
+        return not math.isclose(expected, replayed, rel_tol=0.0, abs_tol=1e-12)
+    return expected != replayed
+
+
+def _audit_forecast_v2_record(record: dict[str, Any]) -> tuple[int, int]:
+    """Replay V2 forecast_v2 cohort commit-reveal scoring, EMA, and weights."""
+    round_id = record.get("round_id")
+    cohort_label = (record.get("challenge") or {}).get("cohort_id")
+    mismatches = 0
+
+    challenge = ForecastChallenge.model_validate(record["challenge"])
+    recomputed_snapshot_hash = compute_snapshot_hash(challenge.items)
+    if recomputed_snapshot_hash != challenge.snapshot_hash:
+        mismatches += 1
+        print(
+            f"[MISMATCH] round={round_id} cohort={cohort_label}: snapshot_hash "
+            f"expected={challenge.snapshot_hash!r} replayed={recomputed_snapshot_hash!r}"
+        )
+
+    raw_outcomes = record.get("outcomes") or {}
+    if isinstance(raw_outcomes, list):
+        outcomes = {
+            item.item_id: item
+            for item in (ItemOutcome.model_validate(o) for o in raw_outcomes)
+        }
+    else:
+        outcomes = {
+            str(key): ItemOutcome.model_validate(val)
+            for key, val in raw_outcomes.items()
+        }
+
+    baseline_estimates: dict[str, tuple[float, int]] = {}
+    for item_id, raw_est in (record.get("baseline_estimates") or {}).items():
+        if isinstance(raw_est, dict):
+            prob = float(raw_est["sale_prob_72h"])
+            price_val = (
+                raw_est["expected_price_jpy"]
+                if raw_est.get("expected_price_jpy") is not None
+                else raw_est["predicted_price_jpy"]
+            )
+            baseline_estimates[str(item_id)] = (prob, int(price_val))
+        else:
+            baseline_estimates[str(item_id)] = (float(raw_est[0]), int(raw_est[1]))
+
+    cfg = (
+        ForecastScoringConfig.model_validate(record["scoring_config"])
+        if record.get("scoring_config")
+        else ForecastScoringConfig()
+    )
+
+    submissions: list[MinerForecastSubmission] = []
+    expected_results: list[ForecastScoringResult] = []
+    miner_entries = record.get("miners", [])
+
+    for entry in miner_entries:
+        if isinstance(entry.get("submission"), dict):
+            sub = MinerForecastSubmission.model_validate(entry["submission"])
+        else:
+            sub = MinerForecastSubmission(
+                miner_hotkey=entry["miner_hotkey"],
+                commitment_hash=entry.get("commitment_hash"),
+                committed_at=entry.get("committed_at"),
+                salt=entry.get("salt"),
+                forecasts=entry.get("forecasts") or [],
+            )
+        expected = ForecastScoringResult.model_validate(entry["scoring_result"])
+
+        if sub.commitment_hash and sub.salt and sub.forecasts:
+            recomputed_commit = compute_commitment_hash(
+                challenge.cohort_id,
+                sub.miner_hotkey,
+                sub.salt,
+                sub.forecasts,
+            )
+            commit_ok = recomputed_commit == sub.commitment_hash
+            if "commitment_verified" in entry and bool(entry["commitment_verified"]) != commit_ok:
+                mismatches += 1
+                print(
+                    f"[MISMATCH] round={round_id} hotkey={sub.miner_hotkey}: "
+                    f"commitment_verified expected={entry['commitment_verified']!r} replayed={commit_ok!r}"
+                )
+            elif expected.passed_gates and not commit_ok:
+                mismatches += 1
+                print(
+                    f"[MISMATCH] round={round_id} hotkey={sub.miner_hotkey}: "
+                    f"passed_gates=True despite invalid commitment_hash "
+                    f"expected={sub.commitment_hash!r} replayed={recomputed_commit!r}"
+                )
+
+        submissions.append(sub)
+        expected_results.append(expected)
+
+    replayed_map = score_forecast_submissions(
+        challenge=challenge,
+        submissions=submissions,
+        outcomes=outcomes,
+        baseline_estimates=baseline_estimates,
+        config=cfg,
+    )
+
+    checked = 0
+    miner_hotkeys: list[str] = []
+    replayed_scores: list[float] = []
+
+    for sub, expected in zip(submissions, expected_results):
+        checked += 1
+        miner_hotkeys.append(sub.miner_hotkey)
+        replayed = replayed_map[sub.miner_hotkey]
+        replayed_scores.append(replayed.score)
+
+        diffs: list[str] = []
+        for field in FORECAST_V2_AUDIT_FIELDS:
+            exp_val = getattr(expected, field)
+            rep_val = getattr(replayed, field)
+            if _values_differ(exp_val, rep_val):
+                diffs.append(f"{field}: expected={exp_val!r} replayed={rep_val!r}")
+        if diffs:
+            mismatches += 1
+            print(
+                f"[MISMATCH] round={round_id} hotkey={sub.miner_hotkey}: "
+                + "; ".join(diffs)
+            )
+
+    if "ema_scores_before" in record and record.get("ema_alpha") is not None:
+        ema_before = {
+            str(k): float(v) for k, v in (record.get("ema_scores_before") or {}).items()
+        }
+        round_scores = {hk: score for hk, score in zip(miner_hotkeys, replayed_scores)}
+        updated_ema = update_ema_scores(
+            ema_before,
+            round_scores,
+            alpha=float(record["ema_alpha"]),
+        )
+        replayed_ema_after = {hk: updated_ema[hk] for hk in miner_hotkeys}
+        recorded_ema_after = record.get("ema_scores_after")
+        if recorded_ema_after is not None and recorded_ema_after != replayed_ema_after:
+            mismatches += 1
+            print(
+                f"[MISMATCH] round={round_id}: ema_scores_after "
+                f"expected={recorded_ema_after!r} replayed={replayed_ema_after!r}"
+            )
+        replayed_weights = normalize_weights(
+            [replayed_ema_after[hk] for hk in miner_hotkeys]
+        )
+    else:
+        replayed_weights = normalize_weights(replayed_scores)
+
+    if record.get("weights") is not None and record["weights"] != replayed_weights:
+        mismatches += 1
+        print(
+            f"[MISMATCH] round={round_id}: weights "
+            f"expected={record['weights']!r} replayed={replayed_weights!r}"
+        )
+
+    return checked, mismatches
+
 
 def audit_record(record: dict[str, Any]) -> tuple[int, int]:
-    """Replay score_response for every miner in a round record.
+    """Replay scoring for every miner in a V1 or forecast_v2 round record.
 
     Returns (checked_miners, mismatches).
     """
+    if record.get("schema_version") == "forecast_v2":
+        return _audit_forecast_v2_record(record)
     cfg = (
         ScoringConfig.model_validate(record["scoring_config"])
         if record.get("scoring_config")
