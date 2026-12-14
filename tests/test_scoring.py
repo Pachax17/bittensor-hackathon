@@ -654,3 +654,344 @@ class TestMercariHardening:
         assert not_found_res.exists is False
         assert not_found_res.check_error is False
         assert not_found_res.error == "not_found"
+
+
+# ---------------------------------------------------------------------------
+# V2 Commit-Reveal + Beat-the-Baseline forecast scoring
+# ---------------------------------------------------------------------------
+
+from subnet.protocol import (  # noqa: E402
+    ForecastChallenge,
+    ForecastItem,
+    ItemForecast,
+    ItemOutcome,
+    compute_commitment_hash,
+    compute_snapshot_hash,
+)
+from subnet.scoring import (  # noqa: E402
+    ForecastScoringConfig,
+    MinerForecastSubmission,
+    score_forecast_submissions,
+)
+
+_V2_ITEM_IDS = [f"m2000000000{i}" for i in range(6)]
+_V2_COHORT_ID = "v2-unit-cohort"
+_V2_SOLD = {_V2_ITEM_IDS[0]: True, _V2_ITEM_IDS[1]: True, _V2_ITEM_IDS[2]: True}
+
+
+def _v2_challenge() -> ForecastChallenge:
+    items = [
+        ForecastItem(
+            item_id=item_id,
+            url=build_mercari_url(item_id),
+            title=f"Needles Track Pants {idx}",
+            brand="Needles",
+            category="Bottoms",
+            condition=ItemCondition.GOOD,
+            size="M",
+            listed_price_jpy=10000 + idx * 1000,
+            snapshot_timestamp=MOCK_ANCHOR_TIMESTAMP - 72 * 3600,
+        )
+        for idx, item_id in enumerate(_V2_ITEM_IDS)
+    ]
+    return ForecastChallenge(
+        cohort_id=_V2_COHORT_ID,
+        created_at=MOCK_ANCHOR_TIMESTAMP,
+        items=items,
+        snapshot_hash=compute_snapshot_hash(items),
+        data_origin="synthetic_simulation",
+    )
+
+
+def _v2_outcomes(challenge: ForecastChallenge) -> dict[str, ItemOutcome]:
+    outcomes: dict[str, ItemOutcome] = {}
+    for item in challenge.items:
+        sold = _V2_SOLD.get(item.item_id, False)
+        clearing = int(round(item.listed_price_jpy * 0.9)) if sold else item.listed_price_jpy
+        outcomes[item.item_id] = ItemOutcome(
+            item_id=item.item_id,
+            sold_within_horizon=sold,
+            clearing_price_jpy=clearing,
+            resolved_at=MOCK_ANCHOR_TIMESTAMP + 1,
+        )
+    return outcomes
+
+
+def _v2_baseline(challenge: ForecastChallenge) -> dict[str, tuple[float, int]]:
+    """Public baseline: flat 50% sale probability, expected price == listed price."""
+    return {item.item_id: (0.5, item.listed_price_jpy) for item in challenge.items}
+
+
+def _v2_sub(
+    hotkey: str,
+    forecasts: list[ItemForecast],
+    committed_at: int | None = 1000,
+    salt: str | None = None,
+) -> MinerForecastSubmission:
+    use_salt = salt if salt is not None else f"salt-{hotkey}"
+    return MinerForecastSubmission(
+        miner_hotkey=hotkey,
+        commitment_hash=compute_commitment_hash(_V2_COHORT_ID, hotkey, use_salt, forecasts),
+        committed_at=committed_at,
+        salt=use_salt,
+        forecasts=forecasts,
+    )
+
+
+def _v2_informed_forecasts(
+    challenge: ForecastChallenge,
+    outcomes: dict[str, ItemOutcome],
+    prob_hi: float = 0.8,
+    prob_lo: float = 0.2,
+    price_factor: float = 1.0,
+) -> list[ItemForecast]:
+    return [
+        ItemForecast(
+            item_id=item.item_id,
+            sale_prob_72h=prob_hi if outcomes[item.item_id].sold_within_horizon else prob_lo,
+            predicted_price_jpy=max(
+                1, int(round(outcomes[item.item_id].clearing_price_jpy * price_factor))
+            ),
+        )
+        for item in challenge.items
+    ]
+
+
+def _v2_baseline_forecasts(challenge: ForecastChallenge) -> list[ItemForecast]:
+    return [
+        ItemForecast(
+            item_id=item.item_id,
+            sale_prob_72h=0.5,
+            predicted_price_jpy=item.listed_price_jpy,
+        )
+        for item in challenge.items
+    ]
+
+
+class TestForecastV2Scoring:
+    """score_forecast_submissions: commit-reveal gates and Beat-the-Baseline skill."""
+
+    def test_honest_beats_public_baseline_on_brier_and_mape(self) -> None:
+        challenge = _v2_challenge()
+        outcomes = _v2_outcomes(challenge)
+        sub = _v2_sub("honest", _v2_informed_forecasts(challenge, outcomes))
+        res = score_forecast_submissions(
+            challenge, [sub], outcomes, _v2_baseline(challenge)
+        )["honest"]
+        assert res.passed_gates is True
+        assert res.beat_baseline is True
+        assert res.gate_failure_reason is None
+        assert res.brier_score is not None and res.baseline_brier_score is not None
+        assert res.brier_score < res.baseline_brier_score
+        assert res.brier_skill is not None and res.brier_skill > 0.0
+        assert res.price_mape is not None and res.baseline_price_mape is not None
+        assert res.price_mape < res.baseline_price_mape
+        assert res.price_skill is not None and res.price_skill > 0.0
+        assert res.combined_skill is not None and res.combined_skill > 0.0
+        assert 0.0 < res.score <= 1.0
+        expected = min(1.0, res.combined_skill * ForecastScoringConfig().skill_scale)
+        assert res.score == pytest.approx(round(expected, 6))
+
+    def test_missing_commit(self) -> None:
+        challenge = _v2_challenge()
+        outcomes = _v2_outcomes(challenge)
+        forecasts = _v2_informed_forecasts(challenge, outcomes)
+        none_hash = MinerForecastSubmission(
+            miner_hotkey="no-commit", commitment_hash=None, salt="s", forecasts=forecasts
+        )
+        blank_hash = MinerForecastSubmission(
+            miner_hotkey="blank-commit", commitment_hash="  ", salt="s", forecasts=forecasts
+        )
+        results = score_forecast_submissions(
+            challenge, [none_hash, blank_hash], outcomes, _v2_baseline(challenge)
+        )
+        for hotkey in ("no-commit", "blank-commit"):
+            assert results[hotkey].score == 0.0
+            assert results[hotkey].passed_gates is False
+            assert results[hotkey].gate_failure_reason == "missing_commit"
+
+    def test_missing_reveal(self) -> None:
+        challenge = _v2_challenge()
+        outcomes = _v2_outcomes(challenge)
+        forecasts = _v2_informed_forecasts(challenge, outcomes)
+        committed = _v2_sub("ghost", forecasts)
+        no_reveal = committed.model_copy(update={"salt": None, "forecasts": []})
+        no_forecasts = _v2_sub("empty", forecasts).model_copy(update={"forecasts": []})
+        results = score_forecast_submissions(
+            challenge, [no_reveal, no_forecasts], outcomes, _v2_baseline(challenge)
+        )
+        assert results["ghost"].gate_failure_reason == "missing_reveal"
+        assert results["empty"].gate_failure_reason == "missing_reveal"
+        assert results["ghost"].score == 0.0
+        assert results["empty"].score == 0.0
+
+    def test_invalid_commitment_hash_on_tampered_reveal(self) -> None:
+        challenge = _v2_challenge()
+        outcomes = _v2_outcomes(challenge)
+        committed = _v2_informed_forecasts(challenge, outcomes, prob_hi=0.6, prob_lo=0.4)
+        sub = _v2_sub("liar", committed)
+        tampered = _v2_informed_forecasts(challenge, outcomes, prob_hi=0.99, prob_lo=0.01)
+        tampered_sub = sub.model_copy(update={"forecasts": tampered})
+        res = score_forecast_submissions(
+            challenge, [tampered_sub], outcomes, _v2_baseline(challenge)
+        )["liar"]
+        assert res.score == 0.0
+        assert res.passed_gates is False
+        assert res.beat_baseline is False
+        assert res.gate_failure_reason == "invalid_commitment_hash"
+
+    def test_incomplete_forecasts(self) -> None:
+        challenge = _v2_challenge()
+        outcomes = _v2_outcomes(challenge)
+        partial = _v2_informed_forecasts(challenge, outcomes)[:-2]
+        # Hash is valid over the partial vector, but conclusive items are missing.
+        sub = _v2_sub("partial", partial)
+        res = score_forecast_submissions(
+            challenge, [sub], outcomes, _v2_baseline(challenge)
+        )["partial"]
+        assert res.score == 0.0
+        assert res.passed_gates is False
+        assert res.gate_failure_reason == "incomplete_forecasts"
+
+    def test_duplicate_commitment_copy_earliest_wins(self) -> None:
+        challenge = _v2_challenge()
+        outcomes = _v2_outcomes(challenge)
+        vector = _v2_informed_forecasts(challenge, outcomes)
+        original = _v2_sub("original", vector, committed_at=1000)
+        clone = _v2_sub("clone", [f.model_copy() for f in vector], committed_at=2000)
+        results = score_forecast_submissions(
+            challenge, [clone, original], outcomes, _v2_baseline(challenge)
+        )
+        assert results["original"].beat_baseline is True
+        assert results["original"].score > 0.0
+        assert results["clone"].score == 0.0
+        assert results["clone"].passed_gates is False
+        assert results["clone"].gate_failure_reason == "duplicate_commitment_copy"
+
+    def test_duplicate_commitment_copy_tie_and_missing_timestamp_zero_all(self) -> None:
+        challenge = _v2_challenge()
+        outcomes = _v2_outcomes(challenge)
+        vector = _v2_informed_forecasts(challenge, outcomes)
+
+        tied = score_forecast_submissions(
+            challenge,
+            [
+                _v2_sub("tie-a", vector, committed_at=1500),
+                _v2_sub("tie-b", [f.model_copy() for f in vector], committed_at=1500),
+            ],
+            outcomes,
+            _v2_baseline(challenge),
+        )
+        for hotkey in ("tie-a", "tie-b"):
+            assert tied[hotkey].score == 0.0
+            assert tied[hotkey].gate_failure_reason == "duplicate_commitment_copy"
+
+        untimed = score_forecast_submissions(
+            challenge,
+            [
+                _v2_sub("ts-a", vector, committed_at=1000),
+                _v2_sub("ts-b", [f.model_copy() for f in vector], committed_at=None),
+            ],
+            outcomes,
+            _v2_baseline(challenge),
+        )
+        for hotkey in ("ts-a", "ts-b"):
+            assert untimed[hotkey].score == 0.0
+            assert untimed[hotkey].gate_failure_reason == "duplicate_commitment_copy"
+
+    def test_below_or_equal_public_baseline_scores_zero(self) -> None:
+        challenge = _v2_challenge()
+        outcomes = _v2_outcomes(challenge)
+        lazy = _v2_sub("lazy", _v2_baseline_forecasts(challenge))
+        # Anti-informed: confidently wrong probabilities and prices.
+        wrong = _v2_sub(
+            "wrong",
+            _v2_informed_forecasts(
+                challenge, outcomes, prob_hi=0.1, prob_lo=0.9, price_factor=1.5
+            ),
+        )
+        results = score_forecast_submissions(
+            challenge, [lazy, wrong], outcomes, _v2_baseline(challenge)
+        )
+        lazy_res = results["lazy"]
+        assert lazy_res.passed_gates is True
+        assert lazy_res.beat_baseline is False
+        assert lazy_res.gate_failure_reason == "below_or_equal_public_baseline"
+        assert lazy_res.score == 0.0
+        assert lazy_res.combined_skill == pytest.approx(0.0, abs=1e-9)
+        assert results["wrong"].score == 0.0
+        assert results["wrong"].beat_baseline is False
+        assert results["wrong"].gate_failure_reason == "below_or_equal_public_baseline"
+        assert results["wrong"].combined_skill is not None
+        assert results["wrong"].combined_skill < 0.0
+
+    def test_price_mape_denominator_floor_when_baseline_mape_is_zero(self) -> None:
+        challenge = _v2_challenge()
+        outcomes = _v2_outcomes(challenge)
+        # Baseline predicts the exact clearing price (MAPE_base == 0.0).
+        baseline = {
+            item.item_id: (0.5, outcomes[item.item_id].clearing_price_jpy)
+            for item in challenge.items
+        }
+        # Miner: sharp probabilities, but prices 2% above clearing for sold items.
+        sub = _v2_sub(
+            "floor",
+            _v2_informed_forecasts(challenge, outcomes, price_factor=1.02),
+        )
+        res = score_forecast_submissions(challenge, [sub], outcomes, baseline)["floor"]
+        assert res.baseline_price_mape == pytest.approx(0.0, abs=1e-12)
+        assert res.price_mape == pytest.approx(0.02, abs=2e-3)
+        # Floor 0.05 keeps the penalty bounded instead of dividing by 1e-6.
+        assert res.price_skill is not None
+        assert res.price_skill == pytest.approx(-res.price_mape / 0.05, abs=1e-9)
+        assert res.price_skill > -1.0
+        assert res.beat_baseline is True
+        assert res.score > 0.0
+
+        tiny_floor = ForecastScoringConfig(price_mape_denominator_floor=1e-6)
+        res_tiny = score_forecast_submissions(
+            challenge, [sub], outcomes, baseline, config=tiny_floor
+        )["floor"]
+        assert res_tiny.price_skill is not None and res_tiny.price_skill < -1000.0
+        assert res_tiny.beat_baseline is False
+        assert res_tiny.score == 0.0
+
+    def test_require_positive_brier_skill_blocks_price_only_edge(self) -> None:
+        challenge = _v2_challenge()
+        outcomes = _v2_outcomes(challenge)
+        # Slightly worse-than-baseline probabilities, but perfect clearing prices.
+        sub = _v2_sub(
+            "price-only",
+            _v2_informed_forecasts(challenge, outcomes, prob_hi=0.4, prob_lo=0.6),
+        )
+        baseline = _v2_baseline(challenge)
+
+        strict = score_forecast_submissions(challenge, [sub], outcomes, baseline)["price-only"]
+        assert strict.brier_skill is not None and strict.brier_skill < 0.0
+        assert strict.price_skill is not None and strict.price_skill > 0.0
+        assert strict.combined_skill is not None and strict.combined_skill > 0.0
+        assert strict.beat_baseline is False
+        assert strict.score == 0.0
+        assert strict.passed_gates is True
+        assert strict.gate_failure_reason == "below_or_equal_public_baseline"
+
+        lenient_cfg = ForecastScoringConfig(require_positive_brier_skill=False)
+        lenient = score_forecast_submissions(
+            challenge, [sub], outcomes, baseline, config=lenient_cfg
+        )["price-only"]
+        assert lenient.beat_baseline is True
+        assert lenient.score > 0.0
+        assert lenient.gate_failure_reason is None
+
+    def test_scoring_is_deterministic(self) -> None:
+        challenge = _v2_challenge()
+        outcomes = _v2_outcomes(challenge)
+        subs = [
+            _v2_sub("honest", _v2_informed_forecasts(challenge, outcomes)),
+            _v2_sub("lazy", _v2_baseline_forecasts(challenge)),
+        ]
+        first = score_forecast_submissions(challenge, subs, outcomes, _v2_baseline(challenge))
+        second = score_forecast_submissions(challenge, subs, outcomes, _v2_baseline(challenge))
+        assert {k: v.model_dump() for k, v in first.items()} == {
+            k: v.model_dump() for k, v in second.items()
+        }

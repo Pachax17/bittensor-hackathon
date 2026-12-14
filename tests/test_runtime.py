@@ -657,3 +657,421 @@ async def test_live_validation_round_refuses_mock_fallback(
                     brand="Comme des Garcons",
                     offline_mode=False,
                 )
+
+
+# ---------------------------------------------------------------------------
+# V2 72h Commit-Reveal + Beat-the-Baseline runtime tests
+# ---------------------------------------------------------------------------
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+import json  # noqa: E402
+
+import subnet.miner as miner_module  # noqa: E402
+from subnet.baseline import PublicBaseline  # noqa: E402
+from subnet.cohort_store import CohortStore, verify_challenge_signature  # noqa: E402
+from subnet.protocol import (  # noqa: E402
+    ForecastChallenge,
+    ForecastCommitRequest,
+    ForecastCommitResponse,
+    ForecastItem,
+    ForecastRevealRequest,
+    ForecastRevealResponse,
+    compute_commitment_hash,
+)
+from subnet.validator import build_forecast_challenge, run_forecast_round  # noqa: E402
+
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+_V2_CONDITIONS = ["new", "good", "poor", "like_new", "fair"]
+
+
+def _seed_v2_store(db_path: Path, n: int = 100) -> CohortStore:
+    """Hermetic neon_production-tagged chronological history (condition drives sell-through)."""
+    store = CohortStore(db_path=db_path)
+    start = datetime(2026, 8, 1, 10, 0, tzinfo=timezone.utc)
+    rows = []
+    for i in range(n):
+        condition = _V2_CONDITIONS[i % len(_V2_CONDITIONS)]
+        sold = condition in {"new", "like_new"}
+        listed = 10000 + (i % 7) * 1000
+        first_seen = start + timedelta(hours=6 * i)
+        rows.append(
+            {
+                "source_item_id": f"m5{i:010d}",
+                "brand": "Needles" if i % 2 == 0 else "Visvim",
+                "category": "Bottoms",
+                "title": f"Seeded runtime item {i}",
+                "condition": condition,
+                "size": "M",
+                "listed_price_jpy": listed,
+                "sold_within_72h": sold,
+                "clearing_price_jpy": int(round(listed * 0.9)) if sold else listed,
+                "first_seen_at": first_seen.isoformat(),
+                "resolved_at": (first_seen + timedelta(hours=72)).isoformat(),
+                "data_origin": "neon_production",
+            }
+        )
+    assert store.upsert_historical_records(rows) == n
+    return store
+
+
+def _make_wallet(tmp_path: Path, name: str) -> bt.Wallet:
+    wallet = bt.Wallet(path=str(tmp_path), name=name, hotkey=f"{name}_hk")
+    wallet.create_new_coldkey(n_words=12, use_password=False, overwrite=True)
+    wallet.create_new_hotkey(n_words=12, use_password=False, overwrite=True)
+    return wallet
+
+
+def _sampled_challenge(
+    store: CohortStore,
+    cohort_id: str = "runtime-v2-cohort",
+    size: int = 12,
+    wallet: bt.Wallet | None = None,
+) -> ForecastChallenge:
+    raw_items, _, origin = store.sample_resolved_backtest_cohort(cohort_id, size=size, seed=9)
+    return build_forecast_challenge(
+        cohort_id=cohort_id,
+        items=[ForecastItem.model_validate(raw) for raw in raw_items],
+        created_at=MOCK_ANCHOR_TIMESTAMP,
+        data_origin=origin,
+        wallet=wallet,
+    )
+
+
+class _MinerHttpxProxy:
+    """Replace httpx inside subnet.miner so copycat /predict probes hit in-process ASGI apps."""
+
+    def __init__(self, routes: dict[str, httpx.ASGITransport]) -> None:
+        self._routes = routes
+
+    def AsyncClient(self, *args: object, **kwargs: object) -> httpx.AsyncClient:  # noqa: N802
+        return _REAL_ASYNC_CLIENT(transport=_MultiAppASGITransport(self._routes))
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(httpx, name)
+
+
+@pytest.mark.asyncio
+async def test_v2_miner_commit_reveal_predict_across_all_modes(tmp_path: Path) -> None:
+    """POST /commit + /reveal + /predict on honest/baseline/copycat/liar FastAPI miner apps."""
+    db_path = tmp_path / "cohorts.db"
+    store = _seed_v2_store(db_path)
+    baseline = PublicBaseline.fit_from_records(store.load_chronological_split(split="train"))
+    val_wallet = _make_wallet(tmp_path, "validator")
+    challenge = _sampled_challenge(store, wallet=val_wallet)
+    assert challenge.validator_signature and verify_challenge_signature(challenge)
+    item_ids = {item.item_id for item in challenge.items}
+
+    for mode in (MinerMode.HONEST, MinerMode.BASELINE, MinerMode.COPYCAT, MinerMode.LIAR):
+        hotkey = f"miner-{mode.value}-9000"
+        app = create_app(
+            mode=mode,
+            offline_mode=True,
+            baseline=baseline,
+            miner_hotkey=hotkey,
+            db_path=db_path,
+        )
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://miner") as client:
+                commit_req = ForecastCommitRequest(challenge=challenge, miner_hotkey=hotkey)
+                commit_resp = await client.post(
+                    "/commit", json=commit_req.model_dump(mode="json")
+                )
+                assert commit_resp.status_code == 200, commit_resp.text
+                commit = ForecastCommitResponse.model_validate(commit_resp.json())
+                assert commit.cohort_id == challenge.cohort_id
+                assert commit.miner_hotkey == hotkey
+                assert len(commit.commitment_hash) == 64
+
+                reveal_req = ForecastRevealRequest(
+                    cohort_id=challenge.cohort_id,
+                    commitment_hash=commit.commitment_hash,
+                    snapshot_hash=challenge.snapshot_hash,
+                )
+                reveal_resp = await client.post(
+                    "/reveal", json=reveal_req.model_dump(mode="json")
+                )
+                assert reveal_resp.status_code == 200, reveal_resp.text
+                reveal = ForecastRevealResponse.model_validate(reveal_resp.json())
+                assert {f.item_id for f in reveal.forecasts} == item_ids
+                recomputed = compute_commitment_hash(
+                    challenge.cohort_id, reveal.miner_hotkey, reveal.salt, reveal.forecasts
+                )
+                if mode == MinerMode.LIAR:
+                    assert recomputed != commit.commitment_hash
+                else:
+                    assert recomputed == commit.commitment_hash
+
+                if mode == MinerMode.BASELINE:
+                    by_id = {f.item_id: f for f in reveal.forecasts}
+                    for item in challenge.items:
+                        est = baseline.predict_item(
+                            item.brand, item.category, listed_price_jpy=item.listed_price_jpy
+                        )
+                        assert by_id[item.item_id].sale_prob_72h == pytest.approx(
+                            est.sale_prob_72h, abs=1e-6
+                        )
+                        assert by_id[item.item_id].predicted_price_jpy == est.expected_price_jpy
+
+                sample = challenge.items[0]
+                predict = await client.post(
+                    "/predict",
+                    json={
+                        "item_id": sample.item_id,
+                        "title": sample.title,
+                        "brand": sample.brand,
+                        "category": sample.category,
+                        "condition": sample.condition.value,
+                        "size": sample.size,
+                        "listed_price_jpy": sample.listed_price_jpy,
+                    },
+                )
+                assert predict.status_code == 200, predict.text
+                pred = predict.json()
+                for key in (
+                    "fair_price_jpy",
+                    "predicted_price_jpy",
+                    "sale_prob_72h",
+                    "sells_fast",
+                    "baseline_sale_prob_72h",
+                    "baseline_price_jpy",
+                ):
+                    assert key in pred
+                assert pred["fair_price_jpy"] > 0
+                assert 0.0 <= pred["sale_prob_72h"] <= 1.0
+                assert isinstance(pred["sells_fast"], bool)
+
+                # Protocol guards: unknown cohort reveal, tampered snapshot, forged signature.
+                missing = await client.post(
+                    "/reveal", json={"cohort_id": "never-committed"}
+                )
+                assert missing.status_code == 404
+
+                bad_snapshot = challenge.model_copy(update={"snapshot_hash": "0" * 64})
+                bad_snap_resp = await client.post(
+                    "/commit",
+                    json=ForecastCommitRequest(challenge=bad_snapshot).model_dump(mode="json"),
+                )
+                assert bad_snap_resp.status_code == 400
+
+                forged = challenge.model_copy(update={"validator_signature": "ab" * 64})
+                forged_resp = await client.post(
+                    "/commit",
+                    json=ForecastCommitRequest(challenge=forged).model_dump(mode="json"),
+                )
+                assert forged_resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_v2_run_forecast_round_signed_challenge_hotkey_ema_and_rescore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2 signed commit-reveal rounds: identical challenge, hotkey-keyed EMA, 0 rescore mismatches."""
+    db_path = tmp_path / "cohorts.db"
+    store = _seed_v2_store(db_path)
+    baseline = PublicBaseline.fit_from_records(store.load_chronological_split(split="train"))
+    val_wallet = _make_wallet(tmp_path, "validator")
+
+    modes = [MinerMode.HONEST, MinerMode.BASELINE, MinerMode.COPYCAT, MinerMode.LIAR]
+    urls = [f"http://127.0.0.1:{8101 + idx}" for idx in range(len(modes))]
+    wallets = {mode: _make_wallet(tmp_path, f"miner{mode.value}") for mode in modes}
+    hotkeys = {mode: wallets[mode].hotkey.ss58_address for mode in modes}
+    miner_hotkeys = {url: hotkeys[mode] for url, mode in zip(urls, modes)}
+
+    apps = {
+        url: create_app(
+            mode=mode,
+            offline_mode=True,
+            baseline=baseline,
+            miner_hotkey=hotkeys[mode],
+            db_path=db_path,
+            copy_from_url=urls[0] if mode == MinerMode.COPYCAT else None,
+        )
+        for url, mode in zip(urls, modes)
+    }
+    routes = {url: httpx.ASGITransport(app=app) for url, app in apps.items()}
+    monkeypatch.setattr(miner_module, "httpx", _MinerHttpxProxy(routes))
+
+    ema_state: dict[str, float] = {}
+    records = []
+    async with httpx.AsyncClient(transport=_MultiAppASGITransport(routes)) as http_client:
+        for round_id, seed in enumerate((101, 202)):
+            records.append(
+                await run_forecast_round(
+                    round_id=round_id,
+                    miner_urls=urls,
+                    http_client=http_client,
+                    cohort_store=store,
+                    baseline=baseline,
+                    cohort_size=12,
+                    backtest_cohort=True,
+                    round_seed=seed,
+                    wallet=val_wallet,
+                    miner_hotkeys=miner_hotkeys,
+                    ema_state=ema_state,
+                    ema_alpha=0.3,
+                )
+            )
+
+    r0, r1 = records
+    expected_hotkeys = [hotkeys[mode] for mode in modes]
+    for rec in records:
+        assert rec["schema_version"] == "forecast_v2"
+        assert rec["data_origin"] == "neon_production"
+        assert rec["miner_hotkeys"] == expected_hotkeys
+        assert rec["challenge"]["validator_hotkey"] == val_wallet.hotkey.ss58_address
+        signed = ForecastChallenge.model_validate(rec["challenge"])
+        assert verify_challenge_signature(signed) is True
+        assert sum(rec["weights"]) == pytest.approx(1.0) or sum(rec["weights"]) == 0.0
+
+        # Every miner committed to the exact same signed cohort (same snapshot_hash/items).
+        item_ids = {item["item_id"] for item in rec["challenge"]["items"]}
+        for entry in rec["miners"]:
+            assert entry["commit_error"] is None and entry["reveal_error"] is None
+            assert {f["item_id"] for f in entry["submission"]["forecasts"]} == item_ids
+    for app in apps.values():
+        committed_cohorts = {cohort for cohort, _ in app.state.commitments}
+        assert committed_cohorts == {r0["challenge"]["cohort_id"], r1["challenge"]["cohort_id"]}
+    assert r0["challenge"]["snapshot_hash"] != r1["challenge"]["snapshot_hash"]
+
+    # Adversaries earn exactly 0.0 with the specific gate; honest is never zeroed by a gate.
+    for rec in records:
+        results = rec["scoring_results"]
+        honest_res = results[hotkeys[MinerMode.HONEST]]
+        assert honest_res["passed_gates"] is True
+        assert results[hotkeys[MinerMode.BASELINE]]["score"] == 0.0
+        assert (
+            results[hotkeys[MinerMode.BASELINE]]["gate_failure_reason"]
+            == "below_or_equal_public_baseline"
+        )
+        assert results[hotkeys[MinerMode.COPYCAT]]["score"] == 0.0
+        assert (
+            results[hotkeys[MinerMode.COPYCAT]]["gate_failure_reason"]
+            == "duplicate_commitment_copy"
+        )
+        assert results[hotkeys[MinerMode.LIAR]]["score"] == 0.0
+        assert (
+            results[hotkeys[MinerMode.LIAR]]["gate_failure_reason"] == "invalid_commitment_hash"
+        )
+
+    # Hotkey-keyed EMA: round 0 initializes at raw score, round 1 blends 0.3 * raw + 0.7 * prev.
+    assert r0["ema_alpha"] == 0.3
+    assert r0["ema_scores_before"] == {}
+    assert set(r0["ema_scores_after"]) == set(expected_hotkeys)
+    for hk in expected_hotkeys:
+        s0 = r0["scoring_results"][hk]["score"]
+        s1 = r1["scoring_results"][hk]["score"]
+        assert r0["ema_scores_after"][hk] == round(s0, 6)
+        assert r1["ema_scores_before"][hk] == round(s0, 6)
+        assert r1["ema_scores_after"][hk] == round(0.3 * s1 + 0.7 * round(s0, 6), 6)
+    assert ema_state == r1["ema_scores_after"]
+
+    log_path = tmp_path / "validator-v2.jsonl"
+    for rec in records:
+        append_jsonl_record(log_path, rec)
+    rounds, checked, mismatches = audit_log_file(log_path)
+    assert (rounds, checked, mismatches) == (2, 8, 0)
+    assert rescore_main([str(log_path)]) == 0
+
+    # Deterministic replay must catch a tampered log (score inflated for the liar).
+    tampered = json.loads(log_path.read_text(encoding="utf-8").splitlines()[0])
+    liar_entry = next(m for m in tampered["miners"] if m["miner_hotkey"] == hotkeys[MinerMode.LIAR])
+    liar_entry["scoring_result"]["score"] = 0.9
+    tampered_path = tmp_path / "validator-v2-tampered.jsonl"
+    tampered_path.write_text(json.dumps(tampered) + "\n", encoding="utf-8")
+    assert audit_log_file(tampered_path)[2] > 0
+
+
+@pytest.mark.asyncio
+async def test_v2_gateway_predict_baseline_stats_audit_and_dashboard(tmp_path: Path) -> None:
+    """Gateway V2: /resale/predict, /baseline/stats, /audit/run, /audit/latest and dashboard."""
+    db_path = tmp_path / "cohorts.db"
+    store = _seed_v2_store(db_path)
+    baseline = PublicBaseline.fit_from_records(
+        store.load_chronological_split(split="train"), source="neon_production"
+    )
+    baseline_path = tmp_path / "public_baseline.json"
+    baseline.save_json(baseline_path)
+    log_dir = tmp_path / "logs"
+
+    app = create_gateway_app(
+        miner_urls=[],
+        offline_mode=True,
+        log_dirs=[log_dir],
+        db_path=db_path,
+        baseline_path=baseline_path,
+    )
+    payload = {
+        "title": "Needles Track Pants",
+        "brand": "Needles",
+        "category": "Bottoms",
+        "condition": ItemCondition.GOOD.value,
+        "listed_price_jpy": 12000,
+    }
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as client:
+            predict = await client.post("/resale/predict", json=payload)
+            assert predict.status_code == 200, predict.text
+            pred = predict.json()
+            assert pred["fair_price_jpy"] > 0
+            assert pred["predicted_price_jpy"] == pred["fair_price_jpy"]
+            assert 0.0 <= pred["sale_prob_72h"] <= 1.0
+            assert pred["sells_fast"] is (pred["sale_prob_72h"] >= 0.45)
+            assert 0.0 < pred["baseline_sale_prob_72h"] < 1.0
+            assert pred["baseline_price_jpy"] > 0
+            assert pred["data_origin"] == "neon_production"
+
+            estimate = await client.post("/resale/estimate", json=payload)
+            assert estimate.status_code == 200
+            assert estimate.json()["fair_price_jpy"] == pred["fair_price_jpy"]
+            assert estimate.json()["sale_prob_72h"] == pred["sale_prob_72h"]
+
+            stats = await client.get("/baseline/stats")
+            assert stats.status_code == 200
+            stats_data = stats.json()
+            assert stats_data["baseline_source"] == "neon_production"
+            assert stats_data["data_origin"] == "neon_production"
+            assert stats_data["total_records"] == 80
+            assert stats_data["history"]["total_historical_records"] == 100
+            assert stats_data["history"]["neon_production_items"] == 100
+            assert stats_data["history"]["synthetic_items"] == 0
+            assert {b["brand"] for b in stats_data["top_brands"]} == {"Needles", "Visvim"}
+            lowered = stats.text.lower()
+            assert "postgres" not in lowered and "password" not in lowered
+
+            before = await client.get("/audit/latest")
+            assert before.json()["found"] is False
+
+            run = await client.post("/audit/run")
+            assert run.status_code == 200, run.text
+            run_data = run.json()
+            assert run_data["found"] is True
+            assert run_data["schema_version"] == "forecast_v2"
+            assert run_data["data_origin"] == "neon_production"
+            assert run_data["rounds"] == 1
+            assert run_data["miner_evals"] == 4
+            assert run_data["mismatches"] == 0
+            miners = {m["mode"]: m for m in run_data["latest_round"]["miners"]}
+            assert set(miners) == {"honest", "baseline", "copycat", "liar"}
+            assert miners["baseline"]["score"] == 0.0
+            assert miners["baseline"]["gate_failure_reason"] == "below_or_equal_public_baseline"
+            assert miners["copycat"]["score"] == 0.0
+            assert miners["copycat"]["gate_failure_reason"] == "duplicate_commitment_copy"
+            assert miners["liar"]["score"] == 0.0
+            assert miners["liar"]["gate_failure_reason"] == "invalid_commitment_hash"
+            assert miners["honest"]["passed_gates"] is True
+            for key in ("brier_skill", "price_skill", "beat_baseline", "miner_hotkey"):
+                assert key in miners["honest"]
+
+            latest = await client.get("/audit/latest")
+            latest_data = latest.json()
+            assert latest_data["found"] is True
+            assert latest_data["schema_version"] == "forecast_v2"
+            assert latest_data["mismatches"] == 0
+            assert latest_data["latest_round"]["cohort_size"] == 20
+
+            dashboard = await client.get("/")
+            assert dashboard.status_code == 200
+            assert "Prix juste" in dashboard.text
+            assert "Part vite" in dashboard.text

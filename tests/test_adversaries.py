@@ -374,3 +374,242 @@ def test_revue_hybrid_cheater_loses_to_honest() -> None:
         assert non_future_cheater_result.score < honest_result.score
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# V2 Commit-Reveal + Beat-the-Baseline adversary proof
+# ---------------------------------------------------------------------------
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import pytest  # noqa: E402
+
+from subnet.baseline import PublicBaseline  # noqa: E402
+from subnet.cohort_store import CohortStore  # noqa: E402
+from subnet.protocol import (  # noqa: E402
+    ForecastChallenge,
+    ForecastItem,
+    ItemForecast,
+    ItemOutcome,
+    compute_commitment_hash,
+    compute_snapshot_hash,
+)
+from subnet.scoring import (  # noqa: E402
+    MinerForecastSubmission,
+    score_forecast_submissions,
+)
+from subnet.validator import normalize_weights  # noqa: E402
+
+_V2_CONDITIONS = ["new", "good", "poor", "like_new", "fair"]
+_V2_FAST_CONDITIONS = {"new", "like_new"}
+
+
+def _seed_empirical_store(store: CohortStore, n: int = 100) -> None:
+    """Seed a chronological neon_production history where condition drives 72h sell-through.
+
+    PublicBaseline buckets only by brand::category, so a condition-aware forecaster has
+    genuine out-of-sample edge on the unseen chronological holdout.
+    """
+    start = datetime(2026, 8, 1, 10, 0, tzinfo=timezone.utc)
+    rows = []
+    for i in range(n):
+        condition = _V2_CONDITIONS[i % len(_V2_CONDITIONS)]
+        sold = condition in _V2_FAST_CONDITIONS
+        listed = 10000 + (i % 7) * 1000
+        first_seen = start + timedelta(hours=6 * i)
+        rows.append(
+            {
+                "source_item_id": f"m3{i:010d}",
+                "brand": "Needles" if i % 2 == 0 else "Visvim",
+                "category": "Bottoms",
+                "title": f"Seeded item {i}",
+                "condition": condition,
+                "size": "M",
+                "listed_price_jpy": listed,
+                "sold_within_72h": sold,
+                "clearing_price_jpy": int(round(listed * 0.9)) if sold else listed,
+                "first_seen_at": first_seen.isoformat(),
+                "resolved_at": (first_seen + timedelta(hours=72)).isoformat(),
+                "data_origin": "neon_production",
+            }
+        )
+    assert store.upsert_historical_records(rows) == n
+
+
+def _v2_round_scores(
+    store: CohortStore,
+    baseline: PublicBaseline,
+    honest_fn,
+    cohort_id: str = "adv-v2-cohort",
+    size: int = 12,
+) -> tuple[dict[str, object], str]:
+    raw_items, raw_outcomes, origin = store.sample_resolved_backtest_cohort(
+        cohort_id, size=size, seed=11
+    )
+    items = [ForecastItem.model_validate(raw) for raw in raw_items]
+    outcomes = {o["item_id"]: ItemOutcome.model_validate(o) for o in raw_outcomes}
+    challenge = ForecastChallenge(
+        cohort_id=cohort_id,
+        created_at=1_800_000_000,
+        items=items,
+        snapshot_hash=compute_snapshot_hash(items),
+        data_origin=origin,
+    )
+
+    baseline_estimates: dict[str, tuple[float, int]] = {}
+    baseline_forecasts: list[ItemForecast] = []
+    for item in items:
+        est = baseline.predict_item(
+            item.brand, item.category, listed_price_jpy=item.listed_price_jpy
+        )
+        baseline_estimates[item.item_id] = (est.sale_prob_72h, est.expected_price_jpy)
+        baseline_forecasts.append(
+            ItemForecast(
+                item_id=item.item_id,
+                sale_prob_72h=est.sale_prob_72h,
+                predicted_price_jpy=est.expected_price_jpy,
+            )
+        )
+
+    honest_forecasts = honest_fn(items, outcomes, baseline_estimates)
+    tampered = [
+        ItemForecast(
+            item_id=f.item_id,
+            sale_prob_72h=0.99 if outcomes[f.item_id].sold_within_horizon else 0.01,
+            predicted_price_jpy=outcomes[f.item_id].clearing_price_jpy,
+        )
+        for f in honest_forecasts
+    ]
+
+    def _sub(hotkey, committed_vec, revealed_vec, committed_at):
+        salt = f"salt-{hotkey}"
+        return MinerForecastSubmission(
+            miner_hotkey=hotkey,
+            commitment_hash=compute_commitment_hash(cohort_id, hotkey, salt, committed_vec),
+            committed_at=committed_at,
+            salt=salt,
+            forecasts=revealed_vec,
+        )
+
+    submissions = [
+        _sub("honest", honest_forecasts, honest_forecasts, 1000),
+        _sub("baseline", baseline_forecasts, baseline_forecasts, 1001),
+        _sub("copycat", honest_forecasts, [f.model_copy() for f in honest_forecasts], 1002),
+        _sub("liar", honest_forecasts, tampered, 1003),
+    ]
+    results = score_forecast_submissions(challenge, submissions, outcomes, baseline_estimates)
+    return results, origin
+
+
+def _condition_aware_honest(items, outcomes, baseline_estimates):
+    """Honest forecaster: condition-aware probabilities, baseline-consistent prices."""
+    forecasts = []
+    for item in items:
+        fast = item.condition.value in _V2_FAST_CONDITIONS
+        forecasts.append(
+            ItemForecast(
+                item_id=item.item_id,
+                sale_prob_72h=0.9 if fast else 0.1,
+                predicted_price_jpy=baseline_estimates[item.item_id][1],
+            )
+        )
+    return forecasts
+
+
+def _informed_honest(items, outcomes, baseline_estimates):
+    """Honest forecaster on a synthetic cohort: sharper-than-baseline calibrated signal."""
+    return [
+        ItemForecast(
+            item_id=item.item_id,
+            sale_prob_72h=0.8 if outcomes[item.item_id].sold_within_horizon else 0.2,
+            predicted_price_jpy=outcomes[item.item_id].clearing_price_jpy,
+        )
+        for item in items
+    ]
+
+
+def _assert_v2_ordering(results: dict[str, object]) -> None:
+    assert results["honest"].score > 0.0
+    assert results["honest"].beat_baseline is True
+    assert results["honest"].gate_failure_reason is None
+    assert results["baseline"].score == 0.0
+    assert results["baseline"].gate_failure_reason == "below_or_equal_public_baseline"
+    assert results["copycat"].score == 0.0
+    assert results["copycat"].gate_failure_reason == "duplicate_commitment_copy"
+    assert results["liar"].score == 0.0
+    assert results["liar"].gate_failure_reason == "invalid_commitment_hash"
+
+    weights = normalize_weights(
+        [results[name].score for name in ("honest", "baseline", "copycat", "liar")]
+    )
+    assert weights == [1.0, 0.0, 0.0, 0.0]
+
+
+def test_v2_commit_reveal_adversary_ordering(tmp_path: Path) -> None:
+    """V2: honest > 0.0 and baseline == copycat == liar == 0.0 (empirical + synthetic cohorts)."""
+    # Empirical (neon_production-tagged) chronological history -> unseen 20% holdout cohort.
+    store = CohortStore(db_path=tmp_path / "cohorts.db")
+    _seed_empirical_store(store)
+    train = store.load_chronological_split(split="train")
+    holdout = store.load_chronological_split(split="holdout")
+    assert len(train) == 80 and len(holdout) == 20
+    baseline = PublicBaseline.fit_from_records(train, source="neon_production")
+
+    results, origin = _v2_round_scores(store, baseline, _condition_aware_honest)
+    assert origin == "neon_production"
+    _assert_v2_ordering(results)
+
+    # Synthetic fallback (empty store) is explicitly tagged and never claimed as production.
+    empty_store = CohortStore(db_path=tmp_path / "empty.db")
+    synth_results, synth_origin = _v2_round_scores(
+        empty_store, PublicBaseline.fit_from_records([]), _informed_honest
+    )
+    assert synth_origin == "synthetic_simulation"
+    _assert_v2_ordering(synth_results)
+
+
+def test_v2_copycat_earliest_commit_wins_only_original_is_paid(tmp_path: Path) -> None:
+    """If the clone commits first, the original is the one flagged (timestamp-based earliest wins)."""
+    store = CohortStore(db_path=tmp_path / "cohorts.db")
+    _seed_empirical_store(store)
+    baseline = PublicBaseline.fit_from_records(store.load_chronological_split(split="train"))
+    raw_items, raw_outcomes, origin = store.sample_resolved_backtest_cohort(
+        "adv-v2-order", size=12, seed=3
+    )
+    items = [ForecastItem.model_validate(raw) for raw in raw_items]
+    outcomes = {o["item_id"]: ItemOutcome.model_validate(o) for o in raw_outcomes}
+    challenge = ForecastChallenge(
+        cohort_id="adv-v2-order",
+        created_at=1_800_000_000,
+        items=items,
+        snapshot_hash=compute_snapshot_hash(items),
+        data_origin=origin,
+    )
+    estimates = {
+        item.item_id: (
+            baseline.predict_item(item.brand, item.category, item.listed_price_jpy).sale_prob_72h,
+            baseline.predict_item(
+                item.brand, item.category, item.listed_price_jpy
+            ).expected_price_jpy,
+        )
+        for item in items
+    }
+    vector = _condition_aware_honest(items, outcomes, estimates)
+
+    def _sub(hotkey: str, committed_at: int) -> MinerForecastSubmission:
+        salt = f"salt-{hotkey}"
+        return MinerForecastSubmission(
+            miner_hotkey=hotkey,
+            commitment_hash=compute_commitment_hash(challenge.cohort_id, hotkey, salt, vector),
+            committed_at=committed_at,
+            salt=salt,
+            forecasts=[f.model_copy() for f in vector],
+        )
+
+    results = score_forecast_submissions(
+        challenge, [_sub("late-original", 2000), _sub("early-clone", 1000)], outcomes, estimates
+    )
+    assert results["early-clone"].score > 0.0
+    assert results["late-original"].score == 0.0
+    assert results["late-original"].gate_failure_reason == "duplicate_commitment_copy"

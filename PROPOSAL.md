@@ -1,206 +1,187 @@
 # PROPOSAL — Mekke Resale Intelligence Subnet
 
-> **2026 Bittensor Global Hackathon — Track 1 : Build a Subnet**
-> **Périmètre MVP :** Mercari Japon (1 mois) | **Checkpoint 2 :** 14 – 22 décembre 2026 | **Soumission finale :** 11 – 12 janvier 2027
+> **2026 Bittensor Global Hackathon — Track 1 : Build a Subnet**  
+> **Positionnement :** *« Le premier subnet qui prévoit ce qui va se vendre sur le marché de la seconde main (sous 72 h) et à quel prix. »*  
+> **Périmètre MVP :** Mercari Japon | **Checkpoint 2 :** 14 – 22 décembre 2026 | **Soumission finale :** 11 – 12 janvier 2027
 
 ---
 
 ## Résumé Exécutif
 
-**Mekke Resale Intelligence** est un subnet Bittensor conçu pour transformer le marché fragmenté et opaque de la mode de seconde main en une **commodité de données B2B vérifiable en temps réel** et un **oracle de prix juste instantané**.
+**Mekke Resale Intelligence** est un subnet Bittensor qui transforme l'historique et le flux d'annonces de la mode de seconde main en une **commodité prédictive vérifiable** : anticiper la **probabilité de vente sous 72 heures** et le **prix réel de transaction (*clearing price*)** avant que la vente n'ait lieu.
 
-Là où les scrapers centralisés échouent face aux limitations géo-IP, produisent des données obsolètes et ne fournissent aucune garantie d'intégrité, notre subnet met en concurrence des mineurs décentralisés sur deux tâches complémentaires et objectivement vérifiables (**Option B**) :
-1. **Collecte fraîche vérifiée (50 % du score)** : indexation en direct d'annonces normalisées sur Mercari Japon, auditée par *spot-checking* aléatoire du validateur.
-2. **Oracle de prix juste instantané (50 % du score)** : prédiction du prix réel de vente sur des annonces **effectivement vendues** dont le prix final et l'identifiant direct ont été masqués par le validateur.
+Plutôt que de rémunérer les mineurs pour exécuter un simple script de scraping, le subnet repose sur un principe économique strict : **nous ne payons pas les mineurs pour collecter la donnée.** Tous les mineurs reçoivent à l'instant $T_0$ la **même cohorte d'annonces figée et signée cryptographiquement par le validateur**, soumettent leurs prédictions scellées par **Commit-Reveal SHA-256**, et ne sont rémunérés **que s'ils battent objectivement une référence publique empirique (`PublicBaseline`)** à la résolution du marché ($T_0 + 72\text{ h}$).
 
-Ce mécanisme est protégé par des **portes éliminatoires strictes (*Hard Gates*)** ramenant immédiatement à `0` tout mineur menteur ou hors-sujet, et par une **auditabilité déterministe complète** (`logs/validator-*.jsonl` rejouable à `0 mismatches` via `subnet/rescore.py`).
+Tout mineur qui se contente de recopier la baseline publique, de copier un concurrent ou d'altérer sa révélation reçoit strictement **`0.0`**. Chaque ronde est journalisée au format `schema_version: "forecast_v2"` et rejouable à **`0 mismatches`** par n'importe quel tiers via `subnet/rescore.py`.
 
-**Mekke.co**, agrégateur de mode de seconde main déjà en production, constitue le premier consommateur organique et la vitrine publique du subnet via une passerelle API dédiée (`subnet/gateway.py`), ouvrant la voie aux marques de mode, maisons de luxe et analystes marché.
-
-### Alignement avec les 6 critères du Jury
-
-| Critère du Jury | Pondération | Réponse clé de Mekke Resale Intelligence |
-| :--- | :---: | :--- |
-| **1. Incentive Mechanism Design** | **30 %** | Option B (50 % collecte + 50 % oracle), *Hard Gates* à `0`, preuve anti-triche (`honest > weak > random == liar == 0`), rejeu déterministe (`0 mismatches`). |
-| **2. Technical Execution** | **25 %** | Stack Python 3.10+ / Poetry / `bittensor` / `httpx` / `pydantic` / `fastapi` ; démo Localnet puis Bittensor Testnet (`netuid`, émissions on-chain). |
-| **3. Market Relevance & Commercial Potential** | **15 %** | Indicateurs B2B actionnables (*Resale Retention Rate*, *Sell-through Velocity*, signaux faibles Japon) pour marques, maisons de luxe et analystes. |
-| **4. Suitability for Bittensor** | **10 %** | Collecte géo-distribuée anti-blocage + compétition ouverte de modèles NLP/pricing multilingues (japonais → taxonomie unifiée). |
-| **5. Scalability & Economic Sustainability** | **10 %** | Adaptateurs modulaires (Vinted, Grailed, Depop, Yahoo Auction) + revenus API B2B hors émissions. |
-| **6. Go-to-Market Strategy** | **10 %** | Déploiement immédiat sur **Mekke.co** via `gateway.py` comme preuve de consommation réelle, puis ouverture B2B. |
+**Mekke.co**, agrégateur de mode de seconde main japonaise déjà en production, constitue le premier consommateur organique du subnet via `subnet/gateway.py`, exposant directement les signaux **« Prix juste (¥) »** et **« Part vite (% vente sous 72 h) »** face à la baseline publique.
 
 ---
 
-## 1. Incentive Mechanism Design (30 %)
+### Réponse point par point aux critères du Jury (100 %)
 
-L'économie du subnet repose sur un principe fondamental : **aucun mineur ne peut obtenir de récompense durable sans fournir à la fois de la donnée fraîche authentique et une intelligence de valorisation réelle.**
+| Critère du Jury | Pondération | Preuve concrète & Implémentation dans le dépôt |
+| :--- | :---: | :--- |
+| **1. Incentive Mechanism Design** | **30 %** | **Commit-Reveal SHA-256** sur cohortes $T_0$ identiques + **Beat-the-Baseline** (*Brier Skill* 65 % + *Price MAPE Skill* 35 %). *Hard Gates* à **`0.0`** pour absence de commit/reveal, hash invalide, vecteur incomplet, copie (`duplicate_commitment_copy`) ou skill $\le 0$ (`below_or_equal_public_baseline`). Rejeu déterministe à **`0 mismatches`** (`subnet/rescore.py`). |
+| **2. Technical Execution** | **25 %** | Python 3.12 / Poetry, Bittensor SDK **v11** (`>=11.3.11`, `bittensor.http_auth`, `bt.ServeAxon`, `bt.metagraph.fetch`, `bt.SetWeights`), SQLite durable (`CohortStore`), connecteur **Neon Postgres strictement READ-ONLY**, signature de cohorte par hotkey validateur, API FastAPI (`gateway.py` + `dashboard.py`). |
+| **3. Market Relevance & Commercial Potential** | **15 %** | Indicateurs actionnables avant vente : **probabilité de vente sous 72 h** (*« Part vite »*) et **prix de clearing attendu** (*« Prix juste »*). Valeur directe pour les acheteurs (**Mekke.co**), marques de mode/luxe (*Resale Retention Rate*, vitesse d'écoulement) et analystes financiers. |
+| **4. Suitability for Bittensor** | **10 %** | La prédiction multimodale et multilingue (japonais : état, coupes, éditions limitées, élasticité prix/vitesse) ne possède pas de solution unique : Bittensor met en concurrence ouverte des modèles hétérogènes (tabulaires, LLM, vision) contre une référence publique transparente. |
+| **5. Scalability & Economic Sustainability** | **10 %** | Le schéma `ForecastItem` / `ItemOutcome` est agnostique à la plateforme (Mercari → Yahoo! Auctions, Vinted, Grailed, Depop ; puis montres, automobile, immobilier via `INDUSTRY_EXPANSION.md`). Modèle économique hybride combinant émissions TAO (**18 % owner / 41 % validators / 41 % miners**) et revenus API B2B externes. |
+| **6. Go-to-Market Strategy** | **10 %** | **Mekke.co** consomme déjà les prédictions via `POST /resale/estimate`, `POST /resale/predict` et `GET /baseline/stats` ; extension ensuite vers 3–5 marques/analystes *Design Partners* via abonnements API et facturation à l'usage. |
 
-### 1.1 Architecture du Scoring — Option B (50 % / 50 %)
+---
 
-À chaque ronde d'évaluation, le validateur attribue à chaque mineur $i$ un score composite $S_i \in [0, 1]$ :
+## 1. Incentive Mechanism Design (30 %) : Boucle en 6 étapes
 
-$$S_i = G_i \times \left(0{,}50 \cdot S^{\text{collecte}}_i + 0{,}50 \cdot S^{\text{oracle}}_i\right)$$
+Le cœur du subnet élimine l'arbitrage trivial du MVP V1 (où une annonce déjà vendue pouvait être retrouvée par ses métadonnées) et sépare strictement **la donnée de référence** de **l'intelligence prédictive**.
 
-où $G_i \in \{0, 1\}$ représente le produit des **portes éliminatoires (*Hard Gates*)**.
+### 1.1 Boucle d'exécution en 6 étapes
 
-#### Tâche 1 — Collecte fraîche vérifiée (50 % du score)
-- **Entrée :** Le validateur émet une requête ciblée (ex. marque, catégorie, mots-clés sur Mercari Japon).
-- **Sortie attendue :** Le mineur retourne une liste d'annonces récentes et normalisées selon un schéma Pydantic strict : `brand`, `category`, `condition`, `price_jpy`, `status` (`on_sale` | `sold`), `url`, `timestamp`.
-- **Vérification en direct (*Spot-Checking*) :** Le validateur sélectionne aléatoirement un sous-ensemble d'URLs renvoyées par le mineur et interroge directement Mercari pour vérifier l'existence de l'annonce, la cohérence du prix en JPY et l'exactitude du statut (`on_sale` / `sold`).
-- **Critères de qualité :** Pertinence par rapport à la requête, fraîcheur des annonces, complétude des champs normalisés et latence de réponse.
+1. **Tirage aléatoire et signature du snapshot ($T_0$) :** Le validateur sélectionne une cohorte d'annonces fraîches identiques pour tous les mineurs, calcule `snapshot_hash = compute_snapshot_hash(items)` (SHA-256 du JSON canonique trié par `item_id`), et signe l'instantané avec sa hotkey Bittensor (`sign_challenge_snapshot`).
+2. **Engagement scellé (*Commit*, `POST /commit`) :** Chaque mineur calcule localement, pour chaque article de la cohorte, sa probabilité de vente sous 72 h $p_{i,k} \in [0, 1]$ et son prix de clearing $\hat{p}_{i,k} > 0$, puis renvoie uniquement un hash salé :
+   $$\text{commit}_{i} = \text{SHA-256}\Big(\texttt{cohort\_id} \;\|\; \texttt{miner\_hotkey} \;\|\; \texttt{salt}_i \;\|\; \text{JSON}_{\text{canonique}}(\text{prédictions}_i)\Big)$$
+   où `sale_prob_72h` est normalisé à 6 décimales. En phase de commit, aucun concurrent ne peut lire les prédictions d'un autre mineur.
+3. **Résolution par le marché ($T_0 + 72\text{ h}$) :** Passé l'horizon de 72 h (en mode prospectif réel `prospective_live`) ou à partir d'historiques résolus déjà vieillis d'au moins 72 h (en mode `backtest` sur historique Neon `neon_production` ou simulation hors-ligne `synthetic_simulation`), le validateur collecte l'issue réelle `ItemOutcome` (`sold_within_horizon`, `clearing_price_jpy`). Les articles en erreur de résolution (`resolution_error=True`) sont neutralisés sans pénaliser les mineurs honnêtes.
+4. **Révélation et vérification d'intégrité (*Reveal*, `POST /reveal`) :** Les mineurs révèlent `(salt_i, forecasts_i)`. Le validateur vérifie que l'empreinte recalculée correspond exactement au `commitment_hash` enregistré en phase 1.
+5. **Notation contre la `PublicBaseline` (`score_forecast_submissions`) :** Chaque mineur est comparé à la référence empirique publique (`subnet/baseline.py`), calibrée par lissage de Laplace ($m = 5{,}0$) avec repli hiérarchique (`marque::catégorie` → `marque::*` → `*::catégorie` → `*::*`, taux global par défaut $0{,}28$ et prix médian global $24\,000\;\text{JPY}$).
+6. **Publication et consommation produit :** Le validateur met à jour une moyenne mobile exponentielle (**EMA**, $\alpha = 0{,}3$) **indexée par `miner_hotkey`**, publie les poids normalisés on-chain (`bt.SetWeights`), journalise le round (`schema_version: "forecast_v2"`) pour audit à `0 mismatches`, et alimente **Mekke.co** via `subnet/gateway.py`.
 
-#### Tâche 2 — Oracle de prix juste instantané (50 % du score)
-- **Vérité terrain inaccessible à la triche :** Le validateur sélectionne une annonce **réellement vendue** (*sold*) sur Mercari Japon, **masque le prix final de vente et l'identifiant direct / URL**, puis transmet uniquement les métadonnées descriptives (titre, description, marque, catégorie, état, attributs) aux mineurs.
-- **Sortie attendue :** Chaque mineur prédit le prix juste de transaction $\hat{p}_i$ en JPY.
-- **Calcul du score :** Basé sur l'**erreur relative absolue** (ARE) par rapport au prix réel de vente $p^*$ :
+### 1.2 Formules de Scoring (*Brier Skill* + *Price MAPE Skill*)
 
-$$\text{ARE}_i = \frac{|\hat{p}_i - p^*|}{\max(p^*, 1)}, \qquad S^{\text{oracle}}_i = \max\left(0,\; 1 - \text{ARE}_i\right)$$
+Sur les $N$ articles résolus de façon concluante (`not resolution_error`) :
 
-Ce choix mathématique empêche les mineurs de tricher par simple lookup d'URL (l'identifiant est masqué) et récompense proportionnellement les modèles capables de comprendre les subtilités du marché japonais (état d'usure, éditions limitées, saisonnalité, formulations en japonais).
+- **Score de Brier (probabilité de vente sous 72 h) :**
+  $$\text{Brier}_{\text{miner}} = \frac{1}{N}\sum_{k=1}^{N} (p_k - y_k)^2, \qquad \text{BrierSkill} = \frac{\text{Brier}_{\text{base}} - \text{Brier}_{\text{miner}}}{\max(\text{Brier}_{\text{base}}, 10^{-6})}$$
+  où $y_k \in \{0, 1\}$ indique si l'article $k$ s'est vendu sous 72 h.
 
-### 1.2 Portes éliminatoires (*Hard Gates*)
+- **Erreur relative sur le prix de clearing (sur les $N_{\text{sold}}$ articles vendus) :**
+  $$\text{MAPE}_{\text{miner}} = \frac{1}{N_{\text{sold}}}\sum_{k \in \text{sold}} \min\!\left(1{,}0,\; \frac{|\hat{p}_k - p^*_k|}{p^*_k}\right), \qquad \text{PriceSkill} = \frac{\text{MAPE}_{\text{base}} - \text{MAPE}_{\text{miner}}}{\max(\text{MAPE}_{\text{base}},\; 0{,}05)}$$
 
-La moindre tentative de fraude ou de dégradation volontaire annule immédiatement le score ($G_i = 0$) :
-1. **URL inexistante ou invalide :** Si une URL échantillonnée lors du *spot-check* renvoie une erreur 404/introuvable ou ne correspond pas à une annonce Mercari valide $\Rightarrow S_i = 0$.
-2. **Prix ou statut falsifié :** Si le prix JPY ou le statut (`on_sale` vs `sold`) diffère de l'état vérifié en direct sur Mercari $\Rightarrow S_i = 0$.
-3. **Réponse hors-sujet ou schéma invalide :** Si les annonces retournées ne correspondent pas à la requête émise ou violent le contrat Pydantic $\Rightarrow S_i = 0$.
+  Le plancher $0{,}05$ (`price_mape_denominator_floor`) évite qu'une baseline quasi parfaite sur les prix (par ex. $\text{MAPE}_{\text{base}} \approx 0$ sur l'historique Neon, où les articles vendus se concluent presque toujours au prix affiché) ne fasse exploser le `PriceSkill` (division par $10^{-6}$).
 
-### 1.3 Preuve Anti-Triche : 4 Profils de Mineurs Adversaires
+- **Skill combiné et seuil *Beat-the-Baseline* :**
+  $$\text{CombinedSkill} = 0{,}65 \cdot \text{BrierSkill} + 0{,}35 \cdot \text{PriceSkill}$$
+  *(ou $\text{BrierSkill}$ seul si $N_{\text{sold}} = 0$).*
+  - **Double porte *Beat-the-Baseline* :** il faut à la fois $\text{CombinedSkill} > 10^{-9}$ **et** $\text{BrierSkill} > 10^{-9}$ (`require_positive_brier_skill = True`) : un mineur ne peut pas compenser une probabilité de vente moins bonne que la baseline par un simple gain sur le prix. Si l'une des deux conditions échoue : **`score = 0.0`**, `beat_baseline = False` (`below_or_equal_public_baseline`).
+  - Sinon : **`score = min(1.0, round(CombinedSkill × 2.0, 6))`**, `beat_baseline = True`.
 
-Pour démontrer empiriquement la robustesse du mécanisme, le dépôt intègre nativement quatre comportements de mineurs sélectionnables via `--mode` dans `subnet/miner.py` et testés automatiquement dans `tests/test_adversaries.py` :
+### 1.3 Portes éliminatoires (*Hard Gates*) & Profils adversaires
 
-| Profil (`--mode`) | Comportement simulé | Comportement attendu du Validateur | Score attendu |
+| Porte / Profil (`--mode`) | Comportement vérifié par `score_forecast_submissions` | Raison de sanction | Score |
 | :--- | :--- | :--- | :---: |
-| **`honest`** | Collecte live sur Mercari + estimation de prix cohérente via modèle/heuristique marché. | Passe toutes les *Hard Gates*, forte fraîcheur, faible ARE sur l'oracle. | **Élevé (Top rank)** |
-| **`weak`** | Sert un cache ancien ou des métadonnées partielles, estimation approximative. | Passe les *Hard Gates* si les URLs existent encore, mais pénalisé sur la fraîcheur et l'erreur oracle. | **Faible (> 0)** |
-| **`random`** | Renvoie de vraies annonces Mercari existantes mais totalement hors-sujet par rapport à la requête. | Éliminé par la *Hard Gate* de pertinence hors-sujet. | **`0` strict** |
-| **`liar`** | Fabrique des URLs inexistantes ou falsifie le prix/statut d'annonces réelles. | Éliminé immédiatement lors du *spot-check* en direct. | **`0` strict** |
+| **`honest`** | Calibre un prix juste par marque/catégorie/état et modélise l'élasticité du ratio de sous-cotation (*mispricing*) sur la vitesse de vente sous 72 h et le prix de clearing. | Passe toutes les portes et bat `PublicBaseline` | **`> 0` (Top rank)** |
+| **`baseline`** | Renvoie exactement la prédiction de `PublicBaseline` sans valeur ajoutée prédictive. | `below_or_equal_public_baseline` ($\text{CombinedSkill} \le 0$) | **`0.0` strict** |
+| **`copycat`** | Soumet le même `commitment_hash` ou le même vecteur canonique qu'un autre mineur (seul le `committed_at` strictement antérieur survit ; égalité ou absence d'horodatage élimine tous les duplicats). | `duplicate_commitment_copy` | **`0.0` strict** |
+| **`liar`** | Modifie ses prédictions lors du `/reveal` ou soumet un hash/reveal incomplet ou incohérent. | `invalid_commitment_hash` / `missing_reveal` | **`0.0` strict** |
+| **Omission / Retard** | Aucun engagement enregistré ou cohorte incomplète. | `missing_commit` / `incomplete_forecasts` | **`0.0` strict** |
 
-**Invariant prouvé par la suite de tests :**
-$$\text{Score}(\texttt{honest}) > \text{Score}(\texttt{weak}) > \text{Score}(\texttt{random}) = \text{Score}(\texttt{liar}) = 0$$
+### 1.4 Auditabilité déterministe (`0 mismatches`)
 
-### 1.4 Auditabilité Déterministe (`0 mismatches`)
-
-Chaque cycle du validateur (`subnet/validator.py`) journalise de manière immuable l'intégralité de la session dans `logs/validator-*.jsonl` :
-- Requête émise et métadonnées de l'annonce masquée (avec référence de vérité terrain horodatée) ;
-- Réponses brutes de chaque mineur ;
-- Résultats du *spot-check* en direct ;
-- Scores détaillés (Tâche 1, Tâche 2, *Hard Gates*) et vecteur de poids soumis on-chain (`set_weights`).
-
-Un auditeur tiers peut exécuter `subnet/rescore.py` sur n'importe quel fichier `.jsonl` pour recalculer les scores de manière **100 % déterministe** et vérifier l'absence totale de divergence (`0 mismatches`).
+Le script `subnet/rescore.py` relit chaque ligne `schema_version: "forecast_v2"` de `logs/validator-*.jsonl`, recalcule `compute_snapshot_hash`, vérifie chaque `compute_commitment_hash`, rejoue `score_forecast_submissions`, vérifie l'EMA par `miner_hotkey` et les poids normalisés, et échoue si un seul champ diverge (`mismatches > 0`).
 
 ---
 
 ## 2. Technical Execution (25 %)
 
-L'exécution technique privilégie la sobriété, la reproductibilité et la livraison d'une boucle complète fonctionnelle sur **Localnet** puis sur **Bittensor Testnet** dans le calendrier d'un mois.
-
-### 2.1 Stack Technique & Architecture Cible
-
-- **Langage & Gestionnaire :** Python 3.10+, **Poetry** (`pyproject.toml`).
-- **Cœur Bittensor :** `bittensor` (communication Dendrite/Axon, enregistrement `netuid`, soumission `set_weights`).
-- **Réseau & Validation :** `httpx` (requêtes asynchrones vers Mercari), `pydantic` (contrats de données stricts), `fastapi` (passerelle API B2B & Mekke.co), `pytest` (tests unitaires et adversariaux).
+### 2.1 Architecture du dépôt
 
 ```text
 bittensor-hackathon/
-├── GEMINI.md                  # Spécification et priorités d'ingénierie
-├── PROPOSAL.md                # Ce document de proposition
-├── README.md                  # Guide d'installation, résultats Localnet & Testnet
-├── pyproject.toml             # Dépendances Poetry
+├── PROPOSAL.md                  # Spécification V2 alignée sur les 6 critères du jury
+├── README.md                    # Documentation technique, runbooks & transparence
+├── INDUSTRY_EXPANSION.md        # Modèle de valeur B2B & extension multi-secteurs
+├── pyproject.toml               # Python >=3.10,<3.13, bittensor >=11.3.11, psycopg, fastapi
 ├── subnet/
-│   ├── protocol.py            # Définition Synapse (requête collecte + oracle masqué)
-│   ├── mercari.py             # Client Mercari Japon (recherche + spot-check live)
-│   ├── miner.py               # Mineur multi-profils (--mode honest|weak|random|liar)
-│   ├── validator.py           # Boucle validateur, spot-check, logs .jsonl, set_weights
-│   ├── scoring.py             # Formules Option B + Hard Gates déterministes
-│   ├── rescore.py             # Audit indépendant des logs (vérification 0 mismatches)
-│   └── gateway.py             # API HTTP FastAPI connectant Mekke.co et clients B2B
+│   ├── protocol.py              # ForecastItem, ForecastChallenge, Commit/Reveal, hashing SHA-256
+│   ├── baseline.py              # PublicBaseline (lissage Laplace m=5.0, repli hiérarchique)
+│   ├── cohort_store.py          # CohortStore SQLite, signature Bittensor, sync Neon READ-ONLY
+│   ├── scoring.py               # score_forecast_submissions (Brier + MAPE skill, Hard Gates)
+│   ├── rescore.py               # Audit déterministe V1 & forecast_v2 (0 mismatches)
+│   ├── mercari.py               # Client Mercari Japon (normalisation + résolution)
+│   ├── miner.py                 # Serveur FastAPI mineur (/commit, /reveal, /predict, /query)
+│   ├── validator.py             # Orchestrateur Commit-Reveal, EMA par hotkey, SetWeights
+│   ├── gateway.py               # Passerelle B2B & Mekke.co (/resale/estimate, /predict, /baseline/stats, /audit/*)
+│   └── dashboard.py             # Console éditoriale Mekke.co (prédiction 72h, audit V2, data_origin)
 ├── scripts/
-│   ├── demo.sh                # Orchestration Localnet (1 validateur + 4 mineurs)
-│   ├── testnet_setup.sh       # Création wallets + enregistrement Bittensor Testnet
-│   └── testnet_run.sh         # Lancement session de validation on-chain
-└── tests/
-    ├── test_scoring.py        # Tests unitaires des formules et Hard Gates
-    └── test_adversaries.py    # Preuve honest > weak > random == liar == 0
+│   ├── sync_cohorts.py          # Synchronisation READ-ONLY depuis Neon & calibration baseline
+│   ├── demo.sh                  # Démonstration 4 mineurs (honest, baseline, copycat, liar)
+│   ├── testnet_setup.sh         # Wallets, création subnet & enregistrement Testnet
+│   └── testnet_run.sh           # Boucle validateur on-chain (--discover-metagraph --sign-requests)
+└── tests/                       # Suites unitaires, adversaires, cohort/baseline & runtime ASGI
 ```
 
-### 2.2 Flux d'Exécution & Vérification On-Chain
+### 2.2 Sécurité des données & Distinction `data_origin`
 
-1. **Protocole (`subnet/protocol.py`) :** Une Synapse dédiée transporte conjointement la requête de collecte (Tâche 1) et le payload anonymisé de l'oracle de prix (Tâche 2).
-2. **Boucle Validateur (`subnet/validator.py`) :**
-   - Interroge `mercari.py` pour obtenir une annonce vendue récente et prépare le challenge masqué.
-   - Envoie la Synapse aux mineurs enregistrés sur le `netuid`.
-   - Exécute le *spot-check* sur les résultats de Tâche 1 et calcule l'ARE sur Tâche 2 via `scoring.py`.
-   - Écrit le journal complet dans `logs/validator-*.jsonl` et met à jour les poids sur la blockchain via `set_weights`.
-3. **Passerelle Applicative (`subnet/gateway.py`) :** Expose des endpoints REST FastAPI permettant à **Mekke.co** et aux clients B2B de requêter les annonces vérifiées et les estimations de prix juste sans manipuler directement l'infrastructure Bittensor.
+- **Synchronisation Neon strictement en lecture seule :** `CohortStore.sync_from_neon` exécute immédiatement `conn.read_only = True` et `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;` avant toute lecture sur `listing_lifecycle` et `listing_snapshots` (filtrés à `first_seen_at <= now() - interval '72 hours'` pour éviter tout biais de censure à droite). Aucun identifiant, URL ou secret n'est journalisé ni retourné.
+- **Traçabilité explicite de la provenance (`data_origin`) :** Chaque ronde, réponse API et vue du tableau de bord distingue explicitement :
+  - `prospective_live` : cohorte ouverte en direct à $T_0$ et résolue sur le marché après 72 h ;
+  - `neon_production` : cohorte historique résolue issue de Mekke.co (`backtest` reproductible) ;
+  - `synthetic_simulation` : jeu de démonstration déterministe hors-ligne lorsque aucune base SQLite n'est peuplée — **jamais présenté comme une performance marché réelle**.
 
-### 2.3 Feuille de Route MVP (1 Mois)
+### 2.3 Résultats empiriques observés (backtest Neon, 2026-12-14)
 
-| Jalon | Période | Livrables techniques |
+> Backtest **hors-échantillon sur historique réel** de production Mekke.co — ce n'est **pas** une ronde prospective live : les résultats sont étiquetés `data_origin = "neon_production"`.
+
+| Mesure | Valeur observée |
+| :--- | :--- |
+| Annonces résolues âgées de $\ge 72\text{ h}$ (sync Neon READ-ONLY) | **84 189** (du `2026-08-04` au `2026-12-11`), **12** marques |
+| Vendues sous 72 h | **48 876** soit **58,06 %** |
+| Découpage chronologique 80 / 20 | **67 351** lignes d'apprentissage / **16 838** lignes de *holdout* futur jamais vues |
+| `PublicBaseline` (ajustée uniquement sur l'apprentissage) | **68** buckets (`marque::catégorie`, `marque::*`, `*::catégorie`) |
+| Cohorte de démonstration | **48** annonces tirées dans le *holdout* |
+| `./scripts/demo.sh` (tirage observé) | `honest` = **0,150673** (`beat_baseline=True`, poids **1,0**) ; `baseline` = `copycat` = `liar` = **0,0** ; **`0 mismatches`** |
+| Sur 40 cohortes tirées au hasard (48 annonces, mêmes données) | `honest` bat la baseline sur **39 / 40** cohortes (score moyen **0,167**) ; 40 / 40 avec 200 annonces (score moyen **0,160**) |
+| Suite de tests (`poetry run pytest -v`) | **65 passed** |
+
+*Honnêteté :* l'avantage du mineur `honest` sur la baseline est réel mais modeste (signaux de dérive par marque et d'état calibrés sur l'apprentissage) ; une cohorte de 48 annonces peut, rarement, produire un score `0.0` (observé : 1 exécution sur 6 de la démo observées avant la rédaction de ce document), ce qui est le comportement attendu d'un mécanisme *Beat-the-Baseline* strict.
+
+---
+
+## 3. Transparence & Périmètre (Pré-existant vs Hackathon)
+
+Conformément à notre engagement d'honnêteté technique vis-à-vis du jury :
+
+| Composant | Origine | Détail vérifiable |
 | :--- | :--- | :--- |
-| **Phase 1 : Fondations & Protocole** | Semaine 1 | `pyproject.toml`, `protocol.py`, client `mercari.py` (recherche + vérification unitaire). |
-| **Phase 2 : Moteur de Scoring & Mineurs** | Semaine 2 | `scoring.py` (Option B + *Hard Gates*), `miner.py` (`honest`, `weak`, `random`, `liar`), `test_scoring.py` & `test_adversaries.py`. |
-| **Phase 3 : Checkpoint 2 & Localnet** | **14 – 22 déc. 2026** | `validator.py`, `rescore.py` (`0 mismatches`), `scripts/demo.sh` (1 validateur + 4 mineurs sur Localnet). |
-| **Phase 4 : Testnet & Passerelle Mekke** | Semaine 4 → **11 – 12 janv. 2027** | `testnet_setup.sh`, `testnet_run.sh` (émissions on-chain sur Bittensor Testnet), `gateway.py` connecté à Mekke.co, `README.md` finalisé. |
+| **Mekke.co & base Neon (`listing_lifecycle`, `listing_snapshots`)** | **Pré-existant** *(avant le hackathon)* | Agrégateur web de mode seconde main japonaise et base PostgreSQL historique d'annonces suivies dans le temps. |
+| **Normalisation de marques / catégories Mercari** | **Adapté de Mekke.co** | Règles d'alias EN/JP et de classification de catégories portées dans `subnet/mercari.py` et `subnet/scoring.py`. |
+| **Protocole V2 & Commit-Reveal (`subnet/protocol.py`)** | **Construit pendant le hackathon** | Modèles `ForecastChallenge`, `ForecastCommitRequest/Response`, `ForecastRevealRequest/Response`, `compute_snapshot_hash`, `compute_commitment_hash`. |
+| **Référence empirique (`subnet/baseline.py`)** | **Construit pendant le hackathon** | `PublicBaseline` à lissage de Laplace et repli hiérarchique, calibration via `scripts/sync_cohorts.py`. |
+| **Stockage durable & signature (`subnet/cohort_store.py`)** | **Construit pendant le hackathon** | `CohortStore` SQLite, signature/vérification par hotkey Bittensor v11, connecteur READ-ONLY Neon sans fuite de secrets. |
+| **Moteur de scoring & audit (`subnet/scoring.py`, `rescore.py`)** | **Construit pendant le hackathon** | `score_forecast_submissions` (Brier Skill + Price MAPE Skill + anti-copie + gates) et rejeu `forecast_v2` à `0 mismatches`. |
+| **Runtime Bittensor v11, Passerelle & Console (`miner.py`, `validator.py`, `gateway.py`, `dashboard.py`)** | **Construit pendant le hackathon** | Authentification `http_auth`, découverte metagraph, `SetWeights`, modes adversaires, API B2B V2 et interface d'audit. |
 
 ---
 
-## 3. Market Relevance & Commercial Potential (15 %)
+## 4. Market Relevance, Bittensor Fit & Economics (35 %)
 
-Le marché mondial de la mode de seconde main connaît une croissance structurelle, mais souffre d'un déficit critique de données fiables, standardisées et temps réel.
+### 4.1 Pourquoi prévoir la liquidité à 72 h ?
+- **Acheteurs (Mekke.co) :** Savoir immédiatement si une pièce est affichée à son **« Prix juste (¥) »** et si elle **« Part vite (% vente sous 72 h) »** par rapport à la baseline historique de la marque.
+- **Maisons de luxe & Marques :** Détecter la vitesse d'écoulement (*Sell-through Velocity*) et la décote attendue sur le marché secondaire avant qu'elles n'affectent les ventes primaires.
+- **Analystes & Plateformes de revente :** Transformer un flux d'annonces brutes en probabilités calibrées et en estimations de valeur récupérable.
 
-### 3.1 Le Problème B2B : Opacité & Données Périmées
-Les maisons de luxe, marques de mode et analystes financiers prennent des décisions de pricing, de production et de lutte contre la dévalorisation sans visibilité claire sur la valeur réelle de leurs pièces sur le marché secondaire. Les fournisseurs de données classiques reposent sur des scrapers centralisés fragiles, facilement bloqués, et incapables de garantir qu'une annonce est encore active ou que son prix reflète une transaction réelle.
+### 4.2 Pertinence Bittensor (sans promesse de contournement anti-bot)
+Le subnet **ne revendique aucune « résilience anti-bot par rotation d'IP »** et **ne rémunère pas le scraping**. Bittensor apporte exactement ce dont la prédiction de marché a besoin : une **compétition ouverte de modèles hétérogènes** (NLP japonais, modèles tabulaires sur élasticité prix/état, vision par ordinateur sur photos d'annonces) évalués objectivement sur des cohortes figées contre une baseline publique transparente.
 
-### 3.2 Pourquoi commencer par le Japon (Mercari) ?
-Le Japon est l'un des marchés de seconde main les plus matures, liquides et exigeants au monde pour le luxe, le streetwear et les pièces d'archives. **Mercari Japon** concentre un volume massif de transactions réelles quotidiennes, faisant du marché japonais un **indicateur avancé (*leading indicator*)** des tendances mondiales de valorisation et de désirabilité des marques.
-
-### 3.3 Commodités & Indicateurs Livrés aux Clients Cibles
-
-| Segment Client B2B | Besoin critique | Signaux fournis par le Subnet |
-| :--- | :--- | :--- |
-| **Maisons de luxe** | Protéger la désirabilité et surveiller la rétention de valeur par collection/SKU. | **Resale Retention Rate** (ratio prix de revente réel / prix retail), détection précoce de décote. |
-| **Marques de mode & Streetwear** | Ajuster les volumes de production et repérer les pièces virales par région. | **Sell-through Velocity** (vitesse d'écoulement entre mise en ligne et statut `sold`), **signaux faibles géographiques** (émergence au Japon avant l'Occident). |
-| **Analystes marché & Fonds** | Quantifier la santé réelle d'une marque au-delà des déclarations trimestrielles. | Flux structuré et auditable de transactions vérifiées + **Oracle de prix juste instantané** par attributs. |
+### 4.3 Tokenomics réalistes & Revenus B2B
+- **Répartition standard des émissions Bittensor :** **18 %** propriétaire du subnet / **41 %** validateurs / **41 %** mineurs (sous réserve des paramètres protocole actifs sur le réseau). Ces émissions amorcent la compétition prédictive sans constituer une promesse de rentabilité autonome.
+- **Revenus hors émissions via `gateway.py` :** Abonnements SaaS B2B (tableaux de liquidité & alertes marque) et facturation à l'usage sur `POST /resale/predict` et `GET /baseline/stats` pour acteurs du retail, assureurs et analystes (voir `INDUSTRY_EXPANSION.md` pour l'extension vers l'horlogerie, l'automobile et l'immobilier).
 
 ---
 
-## 4. Suitability for Bittensor (10 %)
+## 5. Limites Assumées & Risques Mitigés
 
-Un subnet Bittensor n'est pas un simple habillage Web3 autour d'un script Python : il résout deux goulots d'étranglement structurels impossibles à résoudre efficacement de manière centralisée.
-
-1. **Collecte géo-distribuée et résilience anti-bot :**
-   Les plateformes de seconde main comme Mercari limitent fortement les requêtes provenant d'adresses IP uniques ou de datacenters centralisés. Sur Bittensor, des dizaines de mineurs indépendants répartis géographiquement assurent une couverture continue et résiliente, tout en étant **économiquement incités à ne jamais mentir** grâce au *spot-checking* et aux *Hard Gates*.
-2. **Compétition ouverte sur le NLP multilingue et le Pricing :**
-   Comprendre une annonce japonaise (« 美品 », « 付属品完備 », « 訳あり »), la normaliser dans une taxonomie B2B internationale (marque, catégorie, état) et prédire son prix de vente exact sur un item masqué est un problème d'intelligence artificielle à part entière. Bittensor permet à des mineurs d'itérer librement sur leurs modèles (LLM fine-tunés, vision par ordinateur, XGBoost/réseaux tabulaires sur historiques) : **les meilleurs modèles captent mécaniquement la majorité des émissions.**
-
----
-
-## 5. Scalability & Economic Sustainability (10 %)
-
-### 5.1 Extensibilité Multi-Plateformes (Post-MVP)
-Bien que le MVP de 1 mois se concentre exclusivement sur **Mercari Japon** afin de garantir une exécution irréprochable avant le 12 janvier 2027, l'architecture du client et du protocole est conçue par **adaptateurs modulaires**.
-- **Phase post-MVP :** Ajout transparent de nouvelles sources géographiques et sectorielles — **Yahoo Auctions** (Japon), **Vinted** (Europe), **Grailed** (Amérique du Nord / Menswear & Archives), **Depop** (UK / US Gen-Z).
-- **Normalisation unifiée :** Le schéma Pydantic de la Synapse reste identique quel que soit le marketplace d'origine, permettant aux clients B2B de comparer le *Resale Retention Rate* d'une même pièce à Tokyo, Paris et New York.
-
-### 5.2 Modèle Économique Hybride (Hors Émissions)
-La pérennité d'un subnet Bittensor exige une demande réelle externe aux émissions de TAO :
-1. **Amorçage par les émissions TAO :** Finance l'infrastructure de collecte distribuée et la R&D des modèles de pricing des mineurs.
-2. **Revenus API B2B via `gateway.py` :**
-   - **Accès Flux Temps Réel & Historique :** Abonnements SaaS / API pour analystes, marques et maisons de luxe.
-   - **API Oracle de Prix Juste :** Facturation à l'usage (au millier d'appels) pour les plateformes de revente, assureurs ou acteurs de la finance cherchant une estimation instantanée.
-   - **Flux de valeur :** Une part des revenus commerciaux B2B alimente la soutenabilité du validateur et la demande organique autour du subnet, réduisant la dépendance pure aux émissions inflationnistes.
+| Risque / Limite | Mitigation implémentée ou assumée |
+| :--- | :--- |
+| **Centralisation du flux de cohortes** | Si les instantanés $T_0$ proviennent d'un validateur ou d'un flux centralisé, chaque `ForecastChallenge` embarque un `snapshot_hash` et une signature cryptographique `validator_signature` vérifiable (`verify_challenge_signature`). Ce point de centralisation des snapshots est explicitement assumé. |
+| **Manipulation de marché (auto-achat)** | Un mineur pourrait acheter un article bon marché pour valider sa prédiction de vente sous 72 h. Le tirage aléatoire sur des **cohortes larges** rend le coût d'auto-achat supérieur au gain marginal d'émissions, et des cohortes multi-marques diluées limitent l'influence d'un item isolé. |
+| **Conditions d'utilisation (ToS) Mercari** | Les conditions d'utilisation de Mercari US interdisent le scraping automatisé ; la portée juridique complète des conditions de Mercari Japon et l'obtention d'accords directs avec **Mercari / revendeurs partenaires** font l'objet d'une démarche en cours. Sans accord API direct, les démonstrations hors-ligne ou backtests historiques restent explicitement étiquetés (`neon_production` ou `synthetic_simulation`). |
+| **Horizon 72 h en démonstration** | Une ronde prospective réelle demande 72 heures avant résolution : `validator.py` supporte à la fois le mode prospectif (`prospective_live` avec résolution différée dans `CohortStore`) et le mode `--backtest-cohort` sur historiques déjà vieillis de $\ge 72\text{ h}$ pour l'audit immédiat. |
 
 ---
 
 ## 6. Go-to-Market Strategy (10 %)
 
-Contrairement à la majorité des projets de hackathon qui doivent chercher un premier utilisateur après le concours, notre subnet dispose déjà d'un **débouché de production immédiat**.
-
-### 6.1 Phase 1 — Mekke.co comme Premier Consommateur Organique (Jour 1)
-**Mekke.co** (dépôt voisin `~/dev/japanese-fashion`), notre agrégateur de mode de seconde main japonaise déjà en ligne, est intégré directement au subnet via `subnet/gateway.py` :
-- **Vitrine publique :** Les utilisateurs de Mekke.co bénéficient d'annonces vérifiées plus fraîches et d'un indicateur de « prix juste estimé » propulsé en direct par les mineurs du subnet.
-- **Boucle de rétroaction réelle :** Le trafic réel de Mekke.co génère des requêtes organiques qui valident la latence, la pertinence et la valeur commerciale de la passerelle API dès le MVP.
-
-### 6.2 Phase 2 — Ouverture B2B (Post-Hackathon)
-1. **Design Partners (Mois 2–3) :** Onboarding de 3 à 5 marques de mode / studios d'analyse via des tableaux de bord *Resale Retention Rate* & *Sell-through Velocity* basés sur les données japonaises.
-2. **API Commerciale Multi-Marchés (Mois 4+) :** Lancement de l'offre commerciale complète couvrant Japon + Europe + US (Mercari, Yahoo Auctions, Vinted, Grailed, Depop) avec SLA de fraîcheur et auditabilité garantie par les preuves on-chain du subnet.
+1. **Jour 1 — Intégration Mekke.co (`gateway.py`) :** Exposition directe des indicateurs **« Prix juste (¥) »**, **« Part vite (% vente sous 72 h) »** et comparaison à `PublicBaseline` via `/resale/estimate`, `/resale/predict` et `/baseline/stats`.
+2. **Mois 2–3 — Design Partners B2B :** Validation auprès de 3 à 5 marques de mode / revendeurs japonais et européens sur la précision *out-of-sample* (Brier Skill et MAPE Skill journalisés).
+3. **Mois 4+ — API Multi-Marchés :** Extension du même contrat `ForecastChallenge` / `ItemOutcome` à Yahoo! Auctions, Vinted, Grailed et Depop, puis aux verticaux à forte valeur unitaire détaillés dans [INDUSTRY_EXPANSION.md](INDUSTRY_EXPANSION.md).

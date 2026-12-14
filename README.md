@@ -2,26 +2,66 @@
 
 **Track 1 — Build a Subnet (2026 Bittensor Global Hackathon)**
 
-Mekke Resale Intelligence is a Bittensor subnet implementing **Option B (Verified Collection + Fair-Price Oracle)** for the Japanese secondhand luxury & designer fashion market (Mercari Japan). It powers [Mekke.co](https://mekke.co) and B2B market-intelligence consumers with verified listings, sell-through liquidity metrics, and fair-price estimates.
+> *"The first Bittensor subnet predicting what will sell on the secondhand market within 72 hours, and at what clearing price."*
+
+Mekke Resale Intelligence powers [Mekke.co](https://mekke.co) and B2B market-intelligence consumers with **72-hour sell-through probability forecasts** (*"Sells Fast"*) and **expected clearing-price estimates** (*"Fair Price"*), benchmarked openly against an empirical `PublicBaseline` via **SHA-256 Commit-Reveal**.
 
 ---
 
-## Incentive Mechanism (Option B — Hardened)
+## Core Principle: Paid to Predict, Not to Scrape
 
-Miners are evaluated in real time on two equally weighted tasks (`50%` / `50%`) guarded by deterministic **Hard Gates** (`score = 0.0` on any violation), with per-miner randomized anti-copycat challenges (`round_seed`), EMA score smoothing (`--ema-alpha`, default `0.3`), and replayable JSONL audit logs (`0 mismatches` via `subnet.rescore`):
+**We do not pay miners to scrape.** Centralized scripts can fetch public listings; Bittensor is used where open model competition genuinely adds value—predicting **whether an item will sell within 72 hours** and **at what clearing price** across multilingual (Japanese/English) secondhand fashion data.
 
-1. **Task 1 — Verified Fresh Collection (`50%`)**:
-   - Given a brand/category query, miners return normalized Mercari listings (`item_id`, `url`, `brand`, `category`, `condition`, `price_jpy`, `status`, `created_timestamp`).
-   - **Random Spot-Check Sampling (`spot_check_seed`)**: Each round derives a per-miner `spot_check_seed` and samples `k` listings without replacement (`spot_check_listings`), preventing partial-catalog cheaters from hiding fabricated items past a fixed prefix.
-   - **2% Price Tolerance & Network-Error Resilience**: Live Mercari checks allow `price_tolerance_ratio = 0.02` (2%) for minor currency/fee rounding. Transient network/HTTP errors (`429`, `5xx`, timeouts) set `check_error = True` and are treated as inconclusive rather than falsely zeroing honest miners, while real `404`s fail with `spot_check_not_found`.
-2. **Task 2 — Instant Fair-Price Oracle (`50%`)**:
-   - The validator selects a real `SOLD` Mercari listing (in `--live` mode it refuses to fall back to the mock catalog if live search returns no `SOLD` listings), strips its price/ID, and sends a **strictly masked challenge** (`brand`, `category`, `condition`, `size` only — `title=None`, `description=None`, `listed_timestamp=None`).
-   - Miners predict the final sold price in JPY; Task 2 scores relative absolute error against the hidden ground-truth `actual_sold_price_jpy`.
-3. **Hard Gates (`score = 0.0`)**:
-   - Empty responses, invalid Mercari URLs (`^m\d{11}$`), off-topic brand mismatches (EN/JP alias-aware), future timestamps (`future_timestamp` when `created_timestamp > reference_timestamp`), and any conclusive spot-check failure (`spot_check_not_found`, `spot_check_status_mismatch`, `spot_check_price_mismatch`, validator-side `spot_check_brand_mismatch`, or freshness-inflation `spot_check_timestamp_mismatch`) immediately zero the miner's score.
-4. **Bittensor v11 Networking, Auth & Chain Safety**:
-   - Uses FastAPI + Pydantic v2 over HTTP with Bittensor v11 (`>=11.3.11,<12.0.0`): miners register endpoints via `bt.ServeAxon` (`--serve-axon`) and verify requests via `bittensor.http_auth` (`--require-auth`), while validators discover active UIDs/hotkeys/axons via `bt.metagraph.fetch` (`--discover-metagraph`), sign `/query` requests via `bittensor.http_auth.sign` (`--sign-requests`), and publish EMA-smoothed weights via `bt.SetWeights` (`--onchain`).
-   - **On-Chain Guard**: `subnet.validator --onchain` refuses to run in offline mode (`ValueError` unless `--live` is passed) so synthetic catalog scores can never be published on-chain.
+### V2 Incentive Mechanism (6-Step Commit-Reveal + Beat-the-Baseline)
+
+1. **Frozen Cohort Snapshot ($T_0$):** The validator samples a cohort of listings (`ForecastItem`), computes a canonical `snapshot_hash` (`compute_snapshot_hash`), and signs the `ForecastChallenge` with its Bittensor hotkey (`sign_challenge_snapshot`). Every miner receives the **exact same cohort**.
+2. **Sealed Commit (`POST /commit`):** Each miner forecasts `(sale_prob_72h, predicted_price_jpy)` per item and returns only a salted SHA-256 commitment (`compute_commitment_hash(cohort_id, miner_hotkey, salt, forecasts)` with `sale_prob_72h` rounded to 6 decimals).
+3. **Market Resolution ($T_0 + 72\text{h}$):** Ground-truth `ItemOutcome` records (`sold_within_horizon`, `clearing_price_jpy`) are collected after the 72-hour horizon (`prospective_live`), or sampled from matured historical records aged $\ge 72\text{h}$ (`neon_production` backtest / `synthetic_simulation` offline demo). Items with `resolution_error=True` are excluded without penalizing miners.
+4. **Reveal & Integrity Check (`POST /reveal`):** Miners reveal `(salt, forecasts)`. Any mismatch with the committed hash immediately zeroes the miner.
+5. **Beat-the-Baseline Scoring (`score_forecast_submissions`):** Each miner is scored against `PublicBaseline` (hierarchical Laplace-smoothed empirical rates $m = 5.0$ across `brand::category -> brand::* -> *::category -> *::*`):
+   - **Brier Skill (65%):** Relative improvement over `PublicBaseline` Brier score on 72-hour sale outcomes.
+   - **Price MAPE Skill (35%):** `PriceSkill = (MAPE_base - MAPE_miner) / max(MAPE_base, 0.05)` on sold items (the `0.05` floor, `price_mape_denominator_floor`, stops a near-perfect price baseline from blowing up the ratio).
+   - **Dual Beat-the-Baseline Gate:** `CombinedSkill = 0.65 * BrierSkill + 0.35 * PriceSkill` must be `> 1e-9` **and** `BrierSkill > 1e-9` (`require_positive_brier_skill`). Otherwise the score is strictly **`0.0`** (`below_or_equal_public_baseline`). When both hold, `score = min(1.0, round(combined_skill * 2.0, 6))`.
+6. **Hard Gates (`score = 0.0`):**
+   - `missing_commit`, `missing_reveal`, `invalid_commitment_hash`, `incomplete_forecasts`
+   - `duplicate_commitment_copy`: if two distinct `miner_hotkey`s submit identical `commitment_hash` or identical canonical forecast vectors, only the strictly earliest `committed_at` survives (ties or missing timestamps zero out all duplicates).
+   - **Deterministic Audit & EMA:** Validator updates EMA weights **keyed by `miner_hotkey`**, logs `schema_version: "forecast_v2"` JSONL records, and `python -m subnet.rescore` replays every score and weight with **`0 mismatches`**.
+
+---
+
+## Transparency: Pre-Existing Assets vs. Hackathon Work
+
+| Component | Origin | Scope |
+| :--- | :--- | :--- |
+| **Mekke.co & Neon Postgres (`listing_lifecycle`, `listing_snapshots`)** | **Pre-existing** *(prior to hackathon)* | Production Japanese secondhand fashion aggregator and historical listing lifecycle database. |
+| **Brand/Category Taxonomy Normalization** | **Adapted from Mekke.co** | EN/JP brand alias resolution and Japanese title category refinement (`subnet/mercari.py`, `subnet/scoring.py`). |
+| **V2 Protocol & Commit-Reveal Hashing** | **Built during hackathon** | `ForecastItem`, `ForecastChallenge`, `ForecastCommitRequest/Response`, `ForecastRevealRequest/Response`, `compute_snapshot_hash`, `compute_commitment_hash` (`subnet/protocol.py`). |
+| **Public Empirical Baseline** | **Built during hackathon** | `PublicBaseline` with Laplace smoothing ($m=5.0$) and hierarchical fallback (`subnet/baseline.py`). |
+| **Cohort Store & Read-Only Neon Sync** | **Built during hackathon** | SQLite `CohortStore`, Bittensor hotkey snapshot signing/verification, and strict read-only `sync_from_neon` (`subnet/cohort_store.py`, `scripts/sync_cohorts.py`). |
+| **Beat-the-Baseline Scoring & Audit** | **Built during hackathon** | `score_forecast_submissions` (Brier + MAPE skill, copycat/tamper gates) and deterministic `forecast_v2` replay (`subnet/scoring.py`, `subnet/rescore.py`). |
+| **Bittensor v11 Runtime, Gateway & Console** | **Built during hackathon** | FastAPI + `bittensor.http_auth` + `bt.ServeAxon` + `bt.metagraph.fetch` + `bt.SetWeights`, adversary modes (`honest`, `baseline`, `copycat`, `liar`), B2B gateway & Mekke.co dashboard (`subnet/miner.py`, `subnet/validator.py`, `subnet/gateway.py`, `subnet/dashboard.py`). |
+
+---
+
+## Honest Data Origin Disclosure (`data_origin`)
+
+Every cohort, validator log, API response, and dashboard badge explicitly labels its provenance:
+
+- **`prospective_live`**: Live $T_0$ Mercari cohort resolved prospectively after 72 hours.
+- **`neon_production`**: Historical backtest cohort sampled from resolved Mekke.co Neon Postgres rows aged at least 72 hours (no right-censoring).
+- **`synthetic_simulation`**: Deterministic offline fallback generated from `MOCK_CATALOG` when local SQLite history is empty. **Used solely for offline unit tests and scoring/gate demos—never misrepresented as live market performance.**
+
+---
+
+## Observed Neon Backtest Results (2026-12-14)
+
+> Out-of-sample **backtest on real Mekke.co production history**, explicitly tagged `data_origin = "neon_production"`; this is **not** a prospective live round.
+
+- **History (strict read-only Neon sync):** `84,189` resolved listings aged >= 72 h, first seen from `2026-08-04` to `2026-12-11`, across `12` brands; `48,876` sold within 72 h (**58.06%**).
+- **Chronological 80/20 split:** `67,351` train rows / `16,838` unseen future holdout rows. `PublicBaseline` is fitted on the train split only (`68` buckets); cohorts are sampled from the holdout (cohort size `48`).
+- **`./scripts/demo.sh` (observed draw):** `honest = 0.150673` (`beat_baseline=True`, weight `1.0`); `baseline = copycat = liar = 0.0` (`below_or_equal_public_baseline` / `duplicate_commitment_copy` / `invalid_commitment_hash`); `Audit complete: files=1 rounds=1 miner_evals=4 mismatches=0`.
+- **Variance disclosure:** over 40 random 48-item holdout cohorts the `honest` miner beat the baseline on `39 / 40` (mean score `0.167`); on 200-item cohorts `40 / 40` (mean `0.160`). Its edge is real but modest, so an occasional 48-item cohort legitimately yields `0.0` (seen in 1 of 6 observed demo runs).
+- **Tests:** `poetry run pytest -v` -> **65 passed**.
 
 ---
 
@@ -29,36 +69,54 @@ Miners are evaluated in real time on two equally weighted tasks (`50%` / `50%`) 
 
 ```text
 .
-├── PROPOSAL.md                # Full subnet specification
-├── INDUSTRY_EXPANSION.md      # B2B monetization, TAO demand & multi-industry roadmap
-├── README.md                  # Documentation, Localnet & Testnet runbooks
-├── pyproject.toml             # Poetry dependencies (bittensor >=11.3.11,<12.0.0) & pytest config
-├── poetry.lock                # Locked dependency graph
+├── PROPOSAL.md                  # Full V2 French specification aligned with the 6 jury criteria
+├── INDUSTRY_EXPANSION.md        # B2B monetization, TAO demand & multi-industry roadmap
+├── README.md                    # Setup, architecture, Localnet & Testnet runbooks
+├── pyproject.toml               # Poetry dependencies (Python >=3.10,<3.13, bittensor >=11.3.11)
+├── poetry.lock                  # Locked dependency graph
 ├── subnet/
-│   ├── protocol.py            # ResaleIntelligenceSynapse, CanonicalCategory & Pydantic models
-│   ├── mercari.py             # MercariClient (offline catalog + live HTTP + spot-check w/ check_error)
-│   ├── miner.py               # FastAPI miner (--mode honest|weak|random|liar, http_auth, ServeAxon)
-│   ├── validator.py           # Validation loop, spot-checks, EMA, metagraph discovery, SetWeights
-│   ├── scoring.py             # Deterministic Option B scoring & Hard Gates
-│   ├── rescore.py             # Independent JSONL audit (0 mismatches)
-│   ├── gateway.py             # B2B / Mekke.co HTTP API & CORS gateway
-│   └── dashboard.py           # Mekke.co-inspired interactive Resale Intelligence & Audit Console
+│   ├── protocol.py              # V2 Forecast + Commit-Reveal Pydantic models & SHA-256 helpers
+│   ├── baseline.py              # PublicBaseline (Laplace smoothing, hierarchical brand/category priors)
+│   ├── cohort_store.py          # SQLite CohortStore, hotkey snapshot signing, read-only Neon sync
+│   ├── scoring.py               # Brier + MAPE skill scoring & anti-cheat Hard Gates
+│   ├── rescore.py               # Independent deterministic JSONL audit (V1 & forecast_v2, 0 mismatches)
+│   ├── mercari.py               # Async Mercari Japan client & normalization
+│   ├── miner.py                 # FastAPI miner (/commit, /reveal, /predict, /query, http_auth, ServeAxon)
+│   ├── validator.py             # V2 Commit-Reveal validator loop, hotkey EMA, metagraph & SetWeights
+│   ├── gateway.py               # B2B / Mekke.co HTTP API (/resale/estimate, /predict, /baseline/stats, /audit/*)
+│   └── dashboard.py             # Mekke.co editorial Forecast, Baseline & Bittensor Audit Console
 ├── scripts/
-│   ├── demo.sh                # Localnet demo (offline default or --live against jp.mercari.com)
-│   ├── testnet_setup.sh       # Bittensor Testnet wallets, optional subnet create, register & hparams start
-│   └── testnet_run.sh         # Live on-chain validator execution (--live --discover-metagraph --sign-requests)
+│   ├── sync_cohorts.py          # Strict read-only Neon sync & PublicBaseline calibration CLI
+│   ├── demo.sh                  # Localnet 4-miner Commit-Reveal demo & rescore verification
+│   ├── testnet_setup.sh         # Bittensor Testnet wallets, subnet create & registration
+│   └── testnet_run.sh           # On-chain Testnet validator execution
 └── tests/
-    ├── test_scoring.py        # Unit tests for Hard Gates, tolerances & Option B scoring
-    ├── test_adversaries.py    # Adversary ordering & randomized spot-check catch-rate proofs
-    └── test_runtime.py        # ASGITransport integration tests (miners, validator, rescore, gateway)
+    ├── test_scoring.py          # Unit tests for scoring formulas, Commit-Reveal & Hard Gates
+    ├── test_adversaries.py      # Adversary ordering proofs
+    ├── test_cohort_baseline.py  # PublicBaseline, CohortStore, snapshot signatures & read-only Neon sync
+    └── test_runtime.py          # ASGITransport integration tests (miners, validator, rescore, gateway)
 ```
 
 ---
 
-## Installation (Poetry)
+## Installation & Baseline Calibration
 
 ```bash
 poetry install
+```
+
+### Calibrate `PublicBaseline` from Neon Postgres (Strict Read-Only)
+
+Requires `DATABASE_URL` in `.env` or environment (connection immediately sets `conn.read_only = True` and `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;` before reading `listing_lifecycle` items $\ge 72\text{h}$ old; credentials are never logged or exposed):
+
+```bash
+poetry run python scripts/sync_cohorts.py --from-neon --stats
+```
+
+Without `DATABASE_URL`, inspect local SQLite stats or generate cold-start priors (`data/public_baseline.json`):
+
+```bash
+poetry run python scripts/sync_cohorts.py --stats
 ```
 
 ---
@@ -69,78 +127,64 @@ poetry install
 poetry run pytest -v
 ```
 
-All **38** unit, adversary, and `ASGITransport` integration tests across `tests/test_scoring.py`, `tests/test_adversaries.py`, and `tests/test_runtime.py` (`38 passed` via `poetry run pytest -v`) run deterministically without live network access.
+**65 passed** at the time of writing. All unit, adversary, cohort/baseline, and `ASGITransport` integration tests (including V2 commit-reveal, hotkey-EMA `forecast_v2` rescore, and gateway tests) run hermetically on temporary SQLite databases, without live network access or external database connections.
 
 ---
 
-## Localnet Demo: Offline vs. Live
+## Localnet Demo
 
-### 1. Offline Localnet (`./scripts/demo.sh`) — Deterministic Synthetic Benchmark
-
-Runs against the deterministic `MOCK_CATALOG` (no external Mercari requests). **Offline scores validate scoring/gate logic only and do not represent real-world market performance.**
+Run the 4-miner Commit-Reveal demonstration (`honest`, `baseline`, `copycat`, `liar`) and verify deterministic audit replay (`0 mismatches`):
 
 ```bash
 ./scripts/demo.sh
 ```
 
-### 2. Live Localnet (`./scripts/demo.sh --live`) — Real Mercari Japan (`jp.mercari.com`)
-
-Runs the same 4 localnet miners (`honest`, `weak`, `random`, `liar` on `127.0.0.1:8001..8004`) against live `jp.mercari.com` listings and live spot-checks:
+Audit any validator JSONL log independently:
 
 ```bash
-./scripts/demo.sh --live
+poetry run python -m subnet.rescore logs/demo/validator-*.jsonl
 ```
-
-Both modes:
-1. Start 4 miners (`honest`, `weak`, `random`, `liar`) on `127.0.0.1:8001..8004` with an `EXIT` cleanup trap.
-2. Wait for all `/health` endpoints to report `ok`.
-3. Run `poetry run python -m subnet.validator --once (--offline | --live) --log-dir logs/demo`.
-4. Audit the generated `validator-*.jsonl` log with `poetry run python -m subnet.rescore` and verify `0 mismatches`.
 
 ---
 
 ## B2B / Mekke.co HTTP Gateway & Dashboard
 
-Start the gateway in offline mode (or pass `--live` and/or `--miners http://127.0.0.1:8001` to query live miners first):
+Start the gateway (offline deterministic mode by default, or pass `--live` and/or `--miners http://127.0.0.1:8001`):
 
 ```bash
 poetry run python -m subnet.gateway --offline --host 127.0.0.1 --port 8080
 ```
 
 Endpoints:
-- `GET /` — Interactive Mekke.co-inspired Resale Intelligence & Bittensor Audit Console (`subnet/dashboard.py`).
-- `GET /health` — Gateway status, live/offline mode, and configured miner URLs.
+- `GET /` — Interactive Mekke.co Forecast, Baseline & Bittensor Audit Console (`subnet/dashboard.py`).
+- `GET /health` — Gateway status, live/offline mode, configured miners, and loaded `data_origin`.
 - `GET /categories` — Canonical garment categories, item conditions, and supported brands.
-- `GET /audit/latest` — Deterministic `rescore.py` summary of the latest `validator-*.jsonl` log (`0 mismatches`).
-- `POST /audit/run` — Execute an on-demand 4-miner validation round and return the audited round summary.
-- `POST /resale/search` — Verified listings + liquidity metrics (`total_listings`, `on_sale_count`, `sold_count`, `sell_through_ratio`, `median_price_jpy`).
+- `GET /baseline/stats` — `PublicBaseline` summary + `CohortStore` lifecycle counts (Neon historical vs. synthetic items, top brand 72h sell-through rates & median prices — zero secrets).
+- `POST /resale/estimate` & `POST /resale/predict` — Returns `fair_price_jpy` (and `predicted_price_jpy`), `sale_prob_72h`, `sells_fast` (`sale_prob_72h >= 0.45`), `baseline_sale_prob_72h`, `baseline_price_jpy`, `data_origin`, and comparables.
   ```bash
-  curl -s -X POST http://127.0.0.1:8080/resale/search \
-    -H "Content-Type: application/json" \
-    -d '{"brand": "Comme des Garcons", "limit": 5}'
-  ```
-- `POST /resale/estimate` — Fair-price JPY oracle estimate with confidence & comparables (`title` is optional and auto-synthesized from `brand` + `category`).
-  ```bash
-  curl -s -X POST http://127.0.0.1:8080/resale/estimate \
+  curl -s -X POST http://127.0.0.1:8080/resale/predict \
     -H "Content-Type: application/json" \
     -d '{"brand": "Comme des Garcons", "category": "Outerwear", "condition": "good"}'
   ```
+- `POST /resale/search` — Normalized Mercari listings + liquidity metrics (`total_listings`, `on_sale_count`, `sold_count`, `sell_through_ratio`, `median_price_jpy`).
+- `GET /audit/latest` — Deterministic `rescore.py` summary of the latest `validator-*.jsonl` log (`schema_version: "forecast_v2"` or V1, `0 mismatches`).
+- `POST /audit/run` — Execute an on-demand 4-miner V2 Commit-Reveal validation round (`honest`, `baseline`, `copycat`, `liar`) and return the audited round summary.
 
 ---
 
 ## Bittensor Testnet Setup & Run
 
-`NETUID` must be explicitly provided (there is no default `NETUID=1`).
+`NETUID` must be explicitly provided (no default `NETUID=1`).
 
 1. **Create wallets & optionally create a new Testnet subnet** (after funding `mekke-validator` from the Testnet faucet):
    ```bash
    CREATE_SUBNET=1 NETWORK=test WALLET_NAME=mekke-validator MINER_WALLET_NAME=mekke-miner ./scripts/testnet_setup.sh
    ```
-2. **Register validator and miner on your assigned `NETUID`** (optionally pass `START_SUBNET=1` to run `btcli hparams start`):
+2. **Register validator and miner on your assigned `NETUID`**:
    ```bash
    NETWORK=test NETUID=<your_netuid> START_SUBNET=1 WALLET_NAME=mekke-validator MINER_WALLET_NAME=mekke-miner ./scripts/testnet_setup.sh
    ```
-3. **Start your live authenticated miner and publish its axon on-chain**:
+3. **Start a live authenticated miner and publish its axon on-chain**:
    ```bash
    poetry run python -m subnet.miner \
      --mode honest --live --require-auth --serve-axon \
@@ -148,38 +192,16 @@ Endpoints:
      --wallet-name mekke-miner --wallet-hotkey default \
      --host 0.0.0.0 --port 8001 --external-ip <your_public_ip>
    ```
-4. **Run the live on-chain validator** (`--live --discover-metagraph --sign-requests`; `MINER_URLS` defaults to empty so active UIDs/hotkeys/axons come from the metagraph):
+4. **Run the live on-chain validator** (`--live --discover-metagraph --sign-requests`):
    ```bash
    NETWORK=test NETUID=<your_netuid> WALLET_NAME=mekke-validator ./scripts/testnet_run.sh
    ```
 
+> **Assumed Limits:** (1) If validator cohorts are served from a shared snapshot feed, snapshots carry `snapshot_hash` + `validator_signature` and this centralization is explicitly disclosed; (2) market-manipulation via self-buying is mitigated by randomizing large multi-brand cohorts; (3) full Mercari Japan Terms of Service and direct reseller data partnerships are under active review—until live partner feeds are active, backtest/offline demonstrations clearly report `neon_production` or `synthetic_simulation`.
+
 ---
 
-## Verification Tables
-
-### Localnet Benchmarks
-
-> **Note:** Offline Localnet (`./scripts/demo.sh`) uses a deterministic synthetic catalog (`MOCK_CATALOG`) to prove scoring & gate invariants, whereas Live Localnet (`./scripts/demo.sh --live`) queries real `jp.mercari.com` listings.
-
-#### Offline Localnet (`./scripts/demo.sh` — Synthetic Catalog)
-
-| UID | Miner Mode | Port | Score | Normalized Weight | Gate Status |
-| --- | --- | --- | --- | --- | --- |
-| `0` | `honest` | `8001` | `0.913744` | `0.548982` | Passed |
-| `1` | `weak` | `8002` | `0.75069` | `0.451018` | Passed |
-| `2` | `random` | `8003` | `0.0` | `0.0` | Failed (off-topic brand mismatch) |
-| `3` | `liar` | `8004` | `0.0` | `0.0` | Failed (spot-check not found / falsified) |
-
-#### Live Localnet (`./scripts/demo.sh --live` — Real `jp.mercari.com`)
-
-| UID | Miner Mode | Port | Score | Normalized Weight | Gate Status |
-| --- | --- | --- | --- | --- | --- |
-| `0` | `honest` | `8001` | `0.629339` | `0.677943` | Passed |
-| `1` | `weak` | `8002` | `0.298968` | `0.322057` | Passed |
-| `2` | `random` | `8003` | `0.0` | `0.0` | Failed (off-topic brand mismatch) |
-| `3` | `liar` | `8004` | `0.0` | `0.0` | Failed (spot-check not found / falsified) |
-
-### Testnet Status
+## Testnet Status
 
 | Parameter | Value |
 | --- | --- |
