@@ -8,4 +8,6 @@ logs/
 .agents/
 GEMINI.md
 STATUS.md
-GUIDE_COMPREHNESION.md
+GUIDE_COMPREHENSION.md
+data/*.db
+data/*.json
