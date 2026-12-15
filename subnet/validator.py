@@ -302,7 +302,7 @@ def discover_miners_from_metagraph(
     netuid: int,
     exclude_hotkey: Optional[str] = None,
 ) -> list[MinerTarget]:
-    """Discover active miners with valid axon endpoints from Bittensor 11.3.11 metagraph."""
+    """Discover registered miners with valid served axon endpoints from Bittensor 11.3.11 metagraph."""
     if (
         inspect.iscoroutinefunction(bt.metagraph.fetch)
         and hasattr(subtensor, "_call")
@@ -318,15 +318,18 @@ def discover_miners_from_metagraph(
 
     targets: list[MinerTarget] = []
     for neuron in metagraph.neurons:
-        if not neuron.active:
+        # Subtensor `neuron.active` tracks validator `set_weights` `last_update`, not miner `ServeAxon`,
+        # so registered miners become `active=False` >5,000 blocks after registration even while serving axons.
+        hotkey = str(neuron.hotkey or "").strip()
+        if not hotkey:
             continue
-        if exclude_hotkey is not None and neuron.hotkey == exclude_hotkey:
+        if exclude_hotkey is not None and hotkey == exclude_hotkey:
             continue
         axon = (neuron.axon or "").strip()
-        if not axon or axon in ("0.0.0.0:0", "None"):
+        if not axon or axon in ("0.0.0.0:0", "0:0", "None") or axon.endswith(":0"):
             continue
         url = axon if axon.startswith(("http://", "https://")) else f"http://{axon}"
-        targets.append(MinerTarget(uid=int(neuron.uid), hotkey=str(neuron.hotkey), url=url))
+        targets.append(MinerTarget(uid=int(neuron.uid), hotkey=hotkey, url=url))
     return targets
 
 
@@ -381,7 +384,7 @@ def _submit_and_record_onchain_weights(
     """Publish weights on-chain and embed the receipt directly in the round audit record."""
     if not round_miner_urls:
         raise RuntimeError(
-            f"No active miners with served axons discovered on netuid={netuid}; "
+            f"No registered miners with served axons discovered on netuid={netuid}; "
             "start a registered miner with --serve-axon first."
         )
     uids = [m["uid"] for m in record["miners"]]

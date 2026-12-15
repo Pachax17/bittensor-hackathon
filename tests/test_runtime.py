@@ -505,7 +505,7 @@ async def test_multi_round_ema_smoothing_and_rescore(tmp_path: Path) -> None:
 def test_discover_miners_from_metagraph_and_submit_weights(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Metagraph discovery filters inactive/self/invalid axons and SetWeights executes cleanly."""
+    """Metagraph discovery includes served axons even when active=False past activity_cutoff."""
 
     def _neuron(uid: int, hotkey: str, active: bool, axon: str | None) -> bt.MetagraphNeuron:
         return bt.MetagraphNeuron(
@@ -554,6 +554,7 @@ def test_discover_miners_from_metagraph_and_submit_weights(
             _neuron(2, "miner_hk_2", False, "127.0.0.1:8002"),
             _neuron(3, "miner_hk_3", True, "0.0.0.0:0"),
             _neuron(4, "miner_hk_4", True, "https://miner4.example.com:8443"),
+            _neuron(5, "miner_hk_5", False, None),
         ],
         commitments={},
         unregistered_commitments={},
@@ -573,12 +574,13 @@ def test_discover_miners_from_metagraph_and_submit_weights(
     )
     assert targets == [
         MinerTarget(uid=1, hotkey="miner_hk_1", url="http://127.0.0.1:8001"),
+        MinerTarget(uid=2, hotkey="miner_hk_2", url="http://127.0.0.1:8002"),
         MinerTarget(uid=4, hotkey="miner_hk_4", url="https://miner4.example.com:8443"),
     ]
 
     receipt = submit_weights_onchain(
         uids=[t.uid for t in targets],
-        weights=[0.7, 0.3],
+        weights=[0.5, 0.3, 0.2],
         netuid=1,
         wallet=mock_wallet,
         subtensor=mock_subtensor,
@@ -591,8 +593,8 @@ def test_discover_miners_from_metagraph_and_submit_weights(
     )
     assert isinstance(called_intent, bt.SetWeights)
     assert called_intent.netuid == 1
-    assert called_intent.uids == [1, 4]
-    assert called_intent.weights == [0.7, 0.3]
+    assert called_intent.uids == [1, 2, 4]
+    assert called_intent.weights == [0.5, 0.3, 0.2]
     assert called_kwargs["wallet"] is mock_wallet
 
 
