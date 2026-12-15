@@ -36,6 +36,10 @@ def render_dashboard_html(
         f'<option value="{html.escape(b)}">{html.escape(b)}</option>'
         for b in brands
     )
+    brand_chips = "\n            ".join(
+        f'<button type="button" class="chip" onclick="presetSearch(\'{html.escape(b, quote=True)}\', \'\')">{html.escape(b)}</button>'
+        for b in brands
+    )
     cat_opts = "\n".join(
         f'<option value="{html.escape(c)}">{html.escape(c)}</option>'
         for c in categories
@@ -524,6 +528,7 @@ def render_dashboard_html(
       <button class="tab-btn active" data-tab="tab-search">01 · Brand Liquidity &amp; Baseline</button>
       <button class="tab-btn" data-tab="tab-oracle">02 · Prix juste &amp; Part vite (72h)</button>
       <button class="tab-btn" data-tab="tab-audit">03 · Commit-Reveal 72h &amp; Audit</button>
+      <button class="tab-btn" data-tab="tab-status">04 · NetUID 722 Status</button>
     </div>
   </nav>
 
@@ -536,13 +541,9 @@ def render_dashboard_html(
           <h2>Explore Brand Liquidity</h2>
           <p class="lead">Inspect Mercari Japan listings alongside empirical 72-hour sell-through baselines calibrated from resolved lifecycle data.</p>
 
-          <div class="chips-label">Quick Presets</div>
+          <div class="chips-label">Mekke.co 12 Real Brands</div>
           <div class="chips">
-            <button type="button" class="chip" onclick="presetSearch('Comme des Garcons', '')">CdG · All</button>
-            <button type="button" class="chip" onclick="presetSearch('Kapital', 'Outerwear')">Kapital · Outerwear</button>
-            <button type="button" class="chip" onclick="presetSearch('Visvim', 'Outerwear')">Visvim · Outerwear</button>
-            <button type="button" class="chip" onclick="presetSearch('Needles', 'Bottoms')">Needles · Bottoms</button>
-            <button type="button" class="chip" onclick="presetSearch('Yohji Yamamoto', '')">Yohji · All</button>
+            {brand_chips}
           </div>
 
           <div class="field">
@@ -559,7 +560,7 @@ def render_dashboard_html(
             </div>
             <div class="field">
               <label for="search-limit">Max Results</label>
-              <input id="search-limit" type="number" min="1" max="50" value="8" />
+              <input id="search-limit" type="number" min="1" max="500" value="50" />
             </div>
           </div>
           <button id="btn-search" class="btn-primary" type="button" onclick="runSearch()">Fetch Market Listings</button>
@@ -592,8 +593,9 @@ def render_dashboard_html(
           <div class="chips-label">Quick Presets</div>
           <div class="chips">
             <button type="button" class="chip" onclick="presetEst('Comme des Garcons', 'Outerwear', 'good', 'M', '28000')">CdG Jacket · ¥28,000</button>
+            <button type="button" class="chip" onclick="presetEst('Undercover', 'Outerwear', 'like_new', '2', '42000')">Undercover · ¥42,000</button>
             <button type="button" class="chip" onclick="presetEst('Kapital', 'Bottoms', 'good', 'W32', '24000')">Kapital Denim · ¥24,000</button>
-            <button type="button" class="chip" onclick="presetEst('Visvim', 'Outerwear', 'like_new', '2', '89000')">Visvim Coat · ¥89,000</button>
+            <button type="button" class="chip" onclick="presetEst('Yohji Yamamoto', 'Outerwear', 'good', '3', '54000')">Yohji Coat · ¥54,000</button>
           </div>
 
           <div class="row-2">
@@ -642,9 +644,9 @@ def render_dashboard_html(
       <div class="card">
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:16px; margin-bottom:20px;">
           <div>
-            <div class="eyebrow">Incentive Proof · Commit-Reveal 72h + Beat-the-Baseline</div>
-            <h2 style="margin-bottom:4px;">4-Miner Competition &amp; Zero-Mismatch Replay</h2>
-            <p class="lead" style="margin:0;">All miners commit salted SHA-256 predictions on the same validator-signed cohort. Lazy baselines, copycats, and tampered reveals score <code>0.0</code>, verified deterministically via <code>rescore.py</code>.</p>
+            <div class="eyebrow">Incentive Proof · Commit-Reveal 72h + Beat-the-Baseline V2.1</div>
+            <h2 style="margin-bottom:4px;">5-Miner Competition &amp; Zero-Mismatch Replay</h2>
+            <p class="lead" style="margin:0;">All 5 miners (<code>honest</code>, <code>tabular</code>, <code>baseline</code>, <code>jitter_copycat</code>, <code>liar</code>) commit salted SHA-256 predictions on a 200-item cohort. Lazy baselines, near-duplicate copycats, and tampered reveals score <code>0.0</code>, verified deterministically via <code>rescore.py</code>.</p>
           </div>
           <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
             <span id="audit-origin-badge" class="badge {origin_class}"><span class="badge-dot"></span>{html.escape(origin_label)}</span>
@@ -670,6 +672,22 @@ def render_dashboard_html(
           <h3>0 Mismatches &amp; Multi-Asset Ready</h3>
           <p>Every <code>forecast_v2</code> round is replayed by <code>rescore.py</code> with <code>0 mismatches</code>. The exact same <code>ForecastChallenge</code> / <code>ItemOutcome</code> loop generalizes to luxury watches, automotive depreciation, and real estate.</p>
         </div>
+      </div>
+    </section>
+    <!-- TAB 4: NETUID 722 STATUS -->
+    <section id="tab-status" class="panel">
+      <div class="card">
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:16px; margin-bottom:20px;">
+          <div>
+            <div class="eyebrow">Bittensor Testnet · NetUID 722 &amp; Corpus Telemetry</div>
+            <h2 style="margin-bottom:4px;">On-Chain Registration, SetWeights &amp; Neon 80/20 Split</h2>
+            <p class="lead" style="margin:0;">Read-only verification of NetUID 722 subnet status, latest on-chain <code>SetWeights</code> extrinsic, Neon lifecycle corpus split, and 5-miner benchmark logs.</p>
+          </div>
+          <div style="display:flex; align-items:center; gap:10px;">
+            <button id="btn-refresh-status" class="btn-secondary" type="button" onclick="loadNetworkStatus()">Refresh Network Status</button>
+          </div>
+        </div>
+        <div id="network-status-body"><div class="empty">Loading NetUID 722 status…</div></div>
       </div>
     </section>
   </main>
@@ -771,13 +789,17 @@ def render_dashboard_html(
           body: JSON.stringify({{
             brand: document.getElementById("search-brand").value,
             category: document.getElementById("search-category").value || null,
-            limit: Number(document.getElementById("search-limit").value || 8)
+            limit: Number(document.getElementById("search-limit").value || 50)
           }})
         }});
         const d = await res.json();
         if (!res.ok) throw new Error(d.detail || `HTTP ${{res.status}}`);
         const m = d.metrics || {{}};
         const soldPct = Math.round((m.sell_through_ratio || 0) * 100);
+        const shownCount = (d.listings || []).length;
+        const priceSplits = (m.median_sold_price_jpy || m.median_listed_price_jpy)
+          ? ` · Sold med ${{fmtYen(m.median_sold_price_jpy)}} / Listed med ${{fmtYen(m.median_listed_price_jpy)}}`
+          : "";
         const itemsHtml = (d.listings || []).map((it) => `
           <div class="listing-item">
             <div>
@@ -793,13 +815,13 @@ def render_dashboard_html(
 
         out.innerHTML = `
           <div class="kpi-grid">
-            <div class="kpi"><div class="kpi-label">Listings</div><div class="kpi-val">${{m.total_listings ?? 0}}</div></div>
+            <div class="kpi"><div class="kpi-label">Corpus Matches</div><div class="kpi-val">${{Number(m.total_listings ?? 0).toLocaleString("en-US")}}</div></div>
             <div class="kpi"><div class="kpi-label">Median Price</div><div class="kpi-val">${{fmtYen(m.median_price_jpy)}}</div></div>
-            <div class="kpi"><div class="kpi-label">Catalog Sold %</div><div class="kpi-val">${{soldPct}}%</div></div>
-            <div class="kpi"><div class="kpi-label">Range</div><div class="kpi-val" style="font-size:14px;">${{fmtYen(m.min_price_jpy)}} – ${{fmtYen(m.max_price_jpy)}}</div></div>
+            <div class="kpi"><div class="kpi-label">72h Sold Rate</div><div class="kpi-val">${{soldPct}}%</div></div>
+            <div class="kpi"><div class="kpi-label">Showing Recent</div><div class="kpi-val">${{shownCount}}</div></div>
           </div>
           <div class="bar-box">
-            <div class="bar-head"><span>Market Liquidity (${{m.sold_count ?? 0}} sold / ${{m.on_sale_count ?? 0}} active)</span><span class="mono">${{esc(d.source)}}</span></div>
+            <div class="bar-head"><span>Corpus Liquidity (${{Number(m.sold_count ?? 0).toLocaleString("en-US")}} sold / ${{Number(m.on_sale_count ?? 0).toLocaleString("en-US")}} active${{priceSplits}})</span><span class="mono">${{esc(d.source)}}</span></div>
             <div class="bar-track"><div class="bar-fill" style="width:${{soldPct}}%"></div></div>
           </div>
           ${{itemsHtml ? `<div class="listing-list">${{itemsHtml}}</div>` : `<div class="empty">No matching listings found for this filter.</div>`}}
@@ -1016,9 +1038,80 @@ def render_dashboard_html(
       }}
     }}
 
+    async function loadNetworkStatus() {{
+      const box = document.getElementById("network-status-body");
+      const btn = document.getElementById("btn-refresh-status");
+      if (btn) btn.disabled = true;
+      try {{
+        const res = await fetch("/network/status");
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.detail || `HTTP ${{res.status}}`);
+
+        const corpus = d.corpus || {{}};
+        const tn = d.latest_testnet_round || {{}};
+        const demo = d.latest_demo_round || {{}};
+        const sw = tn.onchain_set_weights || null;
+        const swLabel = sw && sw.success ? `OK · ${{sw.extrinsic_id || "confirmed"}}` : (tn.found ? "Logged" : "Pending");
+        const totalMismatches = (tn.mismatches ?? 0) + (demo.mismatches ?? 0);
+
+        const renderRoundTable = (title, roundData) => {{
+          if (!roundData || !roundData.found) {{
+            return `<div class="bar-box"><div class="bar-head"><strong>${{esc(title)}}</strong><span>No validator logs yet</span></div></div>`;
+          }}
+          const miners = (roundData.miners || []).map((m) => `
+            <tr>
+              <td><span class="status-pill ${{m.beat_baseline ? "st-sale" : "st-sold"}}">${{esc((m.mode || "miner").toUpperCase())}}</span></td>
+              <td class="mono">${{esc(m.uid ?? "-")}}</td>
+              <td><strong>${{Number(m.score ?? 0).toFixed(4)}}</strong></td>
+              <td>${{((m.weight ?? 0) * 100).toFixed(1)}}%</td>
+              <td class="mono">${{esc(m.gate_failure_reason || (m.beat_baseline ? "beat_baseline" : "—"))}}</td>
+            </tr>
+          `).join("");
+          const swMeta = roundData.onchain_set_weights
+            ? ` · SetWeights: <span class="mono">${{esc(roundData.onchain_set_weights.extrinsic_id || "—")}}</span> (block <span class="mono">${{esc((roundData.onchain_set_weights.block_hash || "").slice(0, 14))}}…</span>)`
+            : "";
+          return `
+            <div class="bar-box" style="margin-bottom:18px;">
+              <div class="bar-head">
+                <span><strong>${{esc(title)}}</strong> · Cohort <span class="mono">${{esc(roundData.cohort_id || "-")}}</span> (${{roundData.cohort_size ?? 0}} items)</span>
+                <span class="status-pill ${{roundData.mismatches === 0 ? "st-sale" : "st-fail"}}">${{roundData.mismatches ?? 0}} mismatches</span>
+              </div>
+              <div class="listing-meta" style="margin-bottom:10px;">
+                Origin: <strong>${{esc(roundData.data_origin || "-")}}</strong> ·
+                Pricing: <span class="mono">${{esc(roundData.pricing_mode || "fixed_price")}}</span> ·
+                Timestamp: <span class="mono">${{esc(roundData.timestamp || "-")}}</span>${{swMeta}}
+              </div>
+              ${{miners ? `
+                <table class="brand-table">
+                  <thead><tr><th>Mode</th><th>UID</th><th>Score</th><th>Weight</th><th>Gate / Status</th></tr></thead>
+                  <tbody>${{miners}}</tbody>
+                </table>
+              ` : `<div class="empty">No miner entries recorded.</div>`}}
+            </div>
+          `;
+        }};
+
+        box.innerHTML = `
+          <div class="kpi-grid">
+            <div class="kpi"><div class="kpi-label">Bittensor NetUID</div><div class="kpi-val">${{d.netuid ?? "—"}}</div></div>
+            <div class="kpi"><div class="kpi-label">On-Chain SetWeights</div><div class="kpi-val" style="font-size:15px;">${{esc(swLabel)}}</div></div>
+            <div class="kpi"><div class="kpi-label">Neon 80/20 Corpus</div><div class="kpi-val">${{Number(corpus.total_records ?? 0).toLocaleString("en-US")}}</div><div class="listing-meta">${{Number(corpus.train_records ?? 0).toLocaleString("en-US")}} train / ${{Number(corpus.holdout_records ?? 0).toLocaleString("en-US")}} holdout · ${{corpus.brands_count ?? 0}} brands</div></div>
+            <div class="kpi"><div class="kpi-label">Rescore Mismatches</div><div class="kpi-val">${{totalMismatches}}</div></div>
+          </div>
+          ${{renderRoundTable("Latest Testnet On-Chain Round (logs/testnet)", tn)}}
+          ${{renderRoundTable("Latest 5-Miner Localnet / Demo Benchmark (logs/demo)", demo)}}
+        `;
+      }} catch (err) {{
+        box.innerHTML = `<div class="empty">Network status error: ${{esc(err.message)}}</div>`;
+      }} finally {{
+        if (btn) btn.disabled = false;
+      }}
+    }}
+
     loadBaselineStats();
     runSearch();
     loadAudit();
+    loadNetworkStatus();
   </script>
 </body>
 </html>"""

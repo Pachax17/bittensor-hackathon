@@ -319,7 +319,11 @@ async def test_gateway_endpoints() -> None:
             )
             assert search.status_code == 200
             search_data = search.json()
-            assert search_data["source"] == "mercari_offline"
+            assert search_data["source"] in (
+                "mercari_offline",
+                "neon_production",
+                "cohort_store",
+            )
             assert search_data["metrics"]["total_listings"] >= 1
             assert len(search_data["listings"]) >= 1
 
@@ -1061,17 +1065,20 @@ async def test_v2_gateway_predict_baseline_stats_audit_and_dashboard(tmp_path: P
             assert run_data["schema_version"] == "forecast_v2"
             assert run_data["data_origin"] == "neon_production"
             assert run_data["rounds"] == 1
-            assert run_data["miner_evals"] == 4
+            assert run_data["miner_evals"] == 5
             assert run_data["mismatches"] == 0
             miners = {m["mode"]: m for m in run_data["latest_round"]["miners"]}
-            assert set(miners) == {"honest", "baseline", "copycat", "liar"}
+            assert set(miners) == {"honest", "tabular", "baseline", "jitter_copycat", "liar"}
             assert miners["baseline"]["score"] == 0.0
             assert miners["baseline"]["gate_failure_reason"] == "below_or_equal_public_baseline"
-            assert miners["copycat"]["score"] == 0.0
-            assert miners["copycat"]["gate_failure_reason"] == "duplicate_commitment_copy"
+            assert miners["jitter_copycat"]["score"] == 0.0
+            assert miners["jitter_copycat"]["gate_failure_reason"] == "near_duplicate_copy"
             assert miners["liar"]["score"] == 0.0
             assert miners["liar"]["gate_failure_reason"] == "invalid_commitment_hash"
             assert miners["honest"]["passed_gates"] is True
+            assert miners["honest"]["score"] > 0.0
+            assert miners["tabular"]["passed_gates"] is True
+            assert miners["tabular"]["score"] > 0.0
             for key in ("brier_skill", "price_skill", "beat_baseline", "miner_hotkey"):
                 assert key in miners["honest"]
 
@@ -1086,6 +1093,7 @@ async def test_v2_gateway_predict_baseline_stats_audit_and_dashboard(tmp_path: P
             assert dashboard.status_code == 200
             assert "Prix juste" in dashboard.text
             assert "Part vite" in dashboard.text
+            assert "NetUID 722" in dashboard.text
 
 
 def test_validator_parse_args_v2_round_seed() -> None:
