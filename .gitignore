@@ -11,3 +11,4 @@ STATUS.md
 GUIDE_COMPREHENSION.md
 data/*.db
 data/*.json
+!data/public_feature_priors.json

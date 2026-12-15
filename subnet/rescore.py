@@ -9,12 +9,15 @@ from pathlib import Path
 import sys
 from typing import Any, Optional
 
+from subnet.cohort_store import verify_outcome_signature
 from subnet.mercari import SpotCheckResult
 from subnet.protocol import (
     ForecastChallenge,
     ItemOutcome,
+    PricingMode,
     ResaleIntelligenceSynapse,
     compute_commitment_hash,
+    compute_outcome_snapshot_hash,
     compute_snapshot_hash,
 )
 from subnet.scoring import (
@@ -89,6 +92,40 @@ def _audit_forecast_v2_record(record: dict[str, Any]) -> tuple[int, int]:
             for key, val in raw_outcomes.items()
         }
 
+    recomputed_outcome_hash = compute_outcome_snapshot_hash(list(outcomes.values()))
+    if "outcome_snapshot_hash" in record and record["outcome_snapshot_hash"] is not None:
+        if recomputed_outcome_hash != record["outcome_snapshot_hash"]:
+            mismatches += 1
+            print(
+                f"[MISMATCH] round={round_id} cohort={cohort_label}: outcome_snapshot_hash "
+                f"expected={record['outcome_snapshot_hash']!r} replayed={recomputed_outcome_hash!r}"
+            )
+
+    if (
+        "outcome_validator_signature" in record
+        and record["outcome_validator_signature"] is not None
+    ):
+        outcome_hotkey = (
+            record.get("outcome_validator_hotkey")
+            or record.get("validator_hotkey")
+            or challenge.validator_hotkey
+        )
+        if outcome_hotkey:
+            hash_to_verify = str(
+                record.get("outcome_snapshot_hash") or recomputed_outcome_hash
+            )
+            if not verify_outcome_signature(
+                challenge.cohort_id,
+                hash_to_verify,
+                str(outcome_hotkey),
+                str(record["outcome_validator_signature"]),
+            ):
+                mismatches += 1
+                print(
+                    f"[MISMATCH] round={round_id} cohort={cohort_label}: "
+                    f"invalid outcome_validator_signature"
+                )
+
     baseline_estimates: dict[str, tuple[float, int]] = {}
     for item_id, raw_est in (record.get("baseline_estimates") or {}).items():
         if isinstance(raw_est, dict):
@@ -102,10 +139,17 @@ def _audit_forecast_v2_record(record: dict[str, Any]) -> tuple[int, int]:
         else:
             baseline_estimates[str(item_id)] = (float(raw_est[0]), int(raw_est[1]))
 
+    raw_scoring_cfg = record.get("scoring_config")
     cfg = (
-        ForecastScoringConfig.model_validate(record["scoring_config"])
-        if record.get("scoring_config")
+        ForecastScoringConfig.model_validate(raw_scoring_cfg)
+        if raw_scoring_cfg
         else ForecastScoringConfig()
+    )
+    raw_pricing_mode = record.get("pricing_mode")
+    if raw_pricing_mode is None and isinstance(raw_scoring_cfg, dict):
+        raw_pricing_mode = raw_scoring_cfg.get("pricing_mode")
+    pricing_mode = (
+        PricingMode(raw_pricing_mode) if raw_pricing_mode is not None else None
     )
 
     submissions: list[MinerForecastSubmission] = []
@@ -156,6 +200,7 @@ def _audit_forecast_v2_record(record: dict[str, Any]) -> tuple[int, int]:
         outcomes=outcomes,
         baseline_estimates=baseline_estimates,
         config=cfg,
+        pricing_mode=pricing_mode,
     )
 
     checked = 0

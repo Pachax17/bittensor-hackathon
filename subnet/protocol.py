@@ -246,6 +246,14 @@ class ResaleIntelligenceSynapse(SynapseBase):
 # ---------------------------------------------------------------------------
 
 
+class PricingMode(str, Enum):
+    """Venue pricing mechanism for a cohort or item."""
+
+    FIXED_PRICE = "fixed_price"
+    OFFER_NEGOTIATED = "offer_negotiated"
+    AUCTION = "auction"
+
+
 class ForecastItem(BaseModel):
     """Frozen Mercari listing snapshot in a V2 72-hour forecast cohort."""
 
@@ -258,6 +266,10 @@ class ForecastItem(BaseModel):
     size: Optional[str] = Field(default=None, description="Optional extracted size.")
     listed_price_jpy: int = Field(..., gt=0, description="Listed price at snapshot time in JPY.")
     snapshot_timestamp: int = Field(..., ge=0, description="Snapshot Unix timestamp (seconds).")
+    pricing_mode: PricingMode = Field(
+        default=PricingMode.FIXED_PRICE,
+        description="Venue pricing mechanism for this item.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -299,7 +311,13 @@ class ForecastItem(BaseModel):
 def compute_snapshot_hash(items: Sequence[ForecastItem]) -> str:
     """Compute SHA-256 hex digest over canonical JSON of items sorted by item_id."""
     sorted_items = sorted(items, key=lambda item: item.item_id)
-    payload = [item.model_dump(mode="json") for item in sorted_items]
+    payload: list[dict[str, Any]] = []
+    for item in sorted_items:
+        dumped = item.model_dump(mode="json")
+        # Omit default fixed_price so legacy V2 snapshot hashes remain identical.
+        if dumped.get("pricing_mode") == PricingMode.FIXED_PRICE.value:
+            dumped.pop("pricing_mode", None)
+        payload.append(dumped)
     canonical_json = json.dumps(
         payload,
         sort_keys=True,
@@ -320,6 +338,7 @@ class ForecastChallenge(BaseModel):
     validator_hotkey: Optional[str] = None
     validator_signature: Optional[str] = None
     data_origin: str = Field(default="prospective_live")
+    pricing_mode: PricingMode = PricingMode.FIXED_PRICE
 
     @field_validator("cohort_id", "snapshot_hash", "data_origin")
     @classmethod
@@ -340,6 +359,28 @@ class ItemForecast(BaseModel):
     def validate_item_id_text(cls, value: str) -> str:
         """Strip and reject whitespace-only item_id."""
         return _validate_non_empty_text(value)
+
+
+def compute_outcome_snapshot_hash(outcomes: Sequence[ItemOutcome]) -> str:
+    """Compute SHA-256 hex digest over canonical JSON of outcomes sorted by item_id."""
+    sorted_outcomes = sorted(outcomes, key=lambda outcome: outcome.item_id)
+    payload = [
+        {
+            "item_id": outcome.item_id,
+            "sold_within_horizon": bool(outcome.sold_within_horizon),
+            "clearing_price_jpy": int(outcome.clearing_price_jpy),
+            "resolved_at": int(outcome.resolved_at),
+            "resolution_error": bool(outcome.resolution_error),
+        }
+        for outcome in sorted_outcomes
+    ]
+    canonical_json = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
 
 def compute_commitment_hash(
@@ -416,3 +457,25 @@ class ItemOutcome(BaseModel):
     def validate_item_id_text(cls, value: str) -> str:
         """Strip and reject whitespace-only item_id."""
         return _validate_non_empty_text(value)
+
+
+def compute_outcome_snapshot_hash(outcomes: Sequence[ItemOutcome]) -> str:
+    """Compute SHA-256 hex digest over canonical JSON of outcomes sorted by item_id."""
+    sorted_outcomes = sorted(outcomes, key=lambda outcome: outcome.item_id)
+    payload = [
+        {
+            "item_id": outcome.item_id,
+            "sold_within_horizon": bool(outcome.sold_within_horizon),
+            "clearing_price_jpy": int(outcome.clearing_price_jpy),
+            "resolved_at": int(outcome.resolved_at),
+            "resolution_error": bool(outcome.resolution_error),
+        }
+        for outcome in sorted_outcomes
+    ]
+    canonical_json = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()

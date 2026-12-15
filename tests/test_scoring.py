@@ -665,6 +665,7 @@ from subnet.protocol import (  # noqa: E402
     ForecastItem,
     ItemForecast,
     ItemOutcome,
+    PricingMode,
     compute_commitment_hash,
     compute_snapshot_hash,
 )
@@ -995,3 +996,189 @@ class TestForecastV2Scoring:
         assert {k: v.model_dump() for k, v in first.items()} == {
             k: v.model_dump() for k, v in second.items()
         }
+
+
+class TestForecastV21Hardening:
+    """V2.1 jury hardening: PricingMode, squared-margin scoring, and Gate 2c near-duplicate."""
+
+    def test_pricing_mode_defaults_and_snapshot_hash(self) -> None:
+        challenge = _v2_challenge()
+        assert challenge.pricing_mode == PricingMode.FIXED_PRICE
+        assert all(item.pricing_mode == PricingMode.FIXED_PRICE for item in challenge.items)
+
+        # Auction item mode alters canonical snapshot_hash while fixed_price keeps V2 compatibility.
+        auction_items = [
+            item.model_copy(update={"pricing_mode": PricingMode.AUCTION})
+            for item in challenge.items
+        ]
+        assert compute_snapshot_hash(auction_items) != challenge.snapshot_hash
+
+    def test_production_v2_config_values(self) -> None:
+        cfg = ForecastScoringConfig.production_v2()
+        assert cfg.brier_weight == 0.65
+        assert cfg.price_weight == 0.35
+        assert cfg.max_price_rel_error_cap == 1.0
+        assert cfg.skill_scale == 6.25
+        assert cfg.score_exponent == 2.0
+        assert cfg.price_mape_denominator_floor == 0.05
+        assert cfg.require_positive_brier_skill is True
+        assert cfg.fixed_price_brier_only is True
+        assert cfg.near_duplicate_l1_threshold == 0.005
+
+    def test_fixed_price_vs_auction_weighting(self) -> None:
+        cfg = ForecastScoringConfig.production_v2()
+        fixed_challenge = _v2_challenge()
+        outcomes = _v2_outcomes(fixed_challenge)
+        baseline = _v2_baseline(fixed_challenge)
+
+        # Good probabilities, terrible clearing prices (price_factor=1.5 -> negative price_skill).
+        forecasts = _v2_informed_forecasts(
+            fixed_challenge, outcomes, prob_hi=0.8, prob_lo=0.2, price_factor=1.5
+        )
+        sub = _v2_sub("miner-a", forecasts)
+
+        # Fixed-price cohort uses 100% Brier skill while still logging price_skill diagnostically.
+        fixed_res = score_forecast_submissions(
+            fixed_challenge, [sub], outcomes, baseline, config=cfg
+        )["miner-a"]
+        assert fixed_res.price_skill is not None and fixed_res.price_skill < 0.0
+        assert fixed_res.brier_skill is not None and fixed_res.brier_skill > 0.0
+        assert fixed_res.combined_skill == pytest.approx(fixed_res.brier_skill)
+        assert fixed_res.beat_baseline is True
+        assert fixed_res.score > 0.0
+
+        # Auction cohort (via challenge.pricing_mode) combines 0.65 * brier_skill + 0.35 * price_skill.
+        auction_challenge = fixed_challenge.model_copy(
+            update={"pricing_mode": PricingMode.AUCTION}
+        )
+        auction_res = score_forecast_submissions(
+            auction_challenge, [sub], outcomes, baseline, config=cfg
+        )["miner-a"]
+        expected_combined = (
+            0.65 * auction_res.brier_skill + 0.35 * auction_res.price_skill
+        )
+        assert auction_res.combined_skill == pytest.approx(expected_combined)
+        assert auction_res.combined_skill < fixed_res.combined_skill
+
+        # Explicit pricing_mode override (OFFER_NEGOTIATED) also enables price_skill weighting.
+        offer_res = score_forecast_submissions(
+            fixed_challenge,
+            [sub],
+            outcomes,
+            baseline,
+            config=cfg,
+            pricing_mode=PricingMode.OFFER_NEGOTIATED,
+        )["miner-a"]
+        assert offer_res.combined_skill == pytest.approx(expected_combined)
+
+    def test_squared_margin_separation(self) -> None:
+        cfg = ForecastScoringConfig.production_v2()
+        challenge = _v2_challenge()
+        outcomes = _v2_outcomes(challenge)
+        baseline = _v2_baseline(challenge)
+
+        # Modest miner (0.515 / 0.485) vs stronger miner (0.53 / 0.47):
+        # both stay under skill cap (0.16), and ~1.97x skill ratio amplifies to ~3.88x score ratio.
+        modest_forecasts = _v2_informed_forecasts(
+            challenge, outcomes, prob_hi=0.515, prob_lo=0.485
+        )
+        stronger_forecasts = _v2_informed_forecasts(
+            challenge, outcomes, prob_hi=0.530, prob_lo=0.470
+        )
+        results = score_forecast_submissions(
+            challenge,
+            [
+                _v2_sub("modest", modest_forecasts, committed_at=1000),
+                _v2_sub("stronger", stronger_forecasts, committed_at=1100),
+            ],
+            outcomes,
+            baseline,
+            config=cfg,
+        )
+        modest_res = results["modest"]
+        stronger_res = results["stronger"]
+        assert modest_res.beat_baseline is True
+        assert stronger_res.beat_baseline is True
+        assert modest_res.score == pytest.approx(
+            round(min(1.0, modest_res.combined_skill * 6.25) ** 2.0, 6)
+        )
+        assert stronger_res.score == pytest.approx(
+            round(min(1.0, stronger_res.combined_skill * 6.25) ** 2.0, 6)
+        )
+        skill_ratio = stronger_res.combined_skill / modest_res.combined_skill
+        score_ratio = stronger_res.score / modest_res.score
+        assert skill_ratio < 2.0
+        assert score_ratio == pytest.approx(skill_ratio ** 2.0, rel=1e-4)
+        assert score_ratio > 3.5
+
+    def test_gate_2c_near_duplicate_copy_earliest_wins_and_distinct_survives(self) -> None:
+        cfg = ForecastScoringConfig.production_v2()
+        challenge = _v2_challenge()
+        outcomes = _v2_outcomes(challenge)
+        baseline = _v2_baseline(challenge)
+
+        orig_forecasts = _v2_informed_forecasts(
+            challenge, outcomes, prob_hi=0.80, prob_lo=0.20
+        )
+        # Copycat adds +/- 1e-4 probability jitter and perturbs prices by +10 JPY to bypass Gate 2b.
+        copycat_forecasts = [
+            ItemForecast(
+                item_id=f.item_id,
+                sale_prob_72h=round(
+                    f.sale_prob_72h + (1e-4 if idx % 2 == 0 else -1e-4), 6
+                ),
+                predicted_price_jpy=f.predicted_price_jpy + 10,
+            )
+            for idx, f in enumerate(orig_forecasts)
+        ]
+        # Distinct model stays outside the 0.005 L1 threshold (0.04 apart per item).
+        distinct_forecasts = _v2_informed_forecasts(
+            challenge, outcomes, prob_hi=0.76, prob_lo=0.24
+        )
+
+        # Submit out of chronological order; committed_at=900 must keep credit.
+        subs = [
+            _v2_sub("copycat", copycat_forecasts, committed_at=1200),
+            _v2_sub("distinct", distinct_forecasts, committed_at=1300),
+            _v2_sub("original", orig_forecasts, committed_at=900),
+        ]
+        results = score_forecast_submissions(
+            challenge, subs, outcomes, baseline, config=cfg
+        )
+
+        assert results["original"].passed_gates is True
+        assert results["original"].beat_baseline is True
+        assert results["original"].score > 0.0
+
+        assert results["copycat"].passed_gates is False
+        assert results["copycat"].beat_baseline is False
+        assert results["copycat"].score == 0.0
+        assert results["copycat"].gate_failure_reason == "near_duplicate_copy"
+
+        assert results["distinct"].passed_gates is True
+        assert results["distinct"].beat_baseline is True
+        assert results["distinct"].score > 0.0
+
+        # Untimed submission loses tie to timed submission; threshold=0.0 disables Gate 2c.
+        untimed_res = score_forecast_submissions(
+            challenge,
+            [
+                _v2_sub("untimed", copycat_forecasts, committed_at=None),
+                _v2_sub("timed", orig_forecasts, committed_at=1000),
+            ],
+            outcomes,
+            baseline,
+            config=cfg,
+        )
+        assert untimed_res["timed"].score > 0.0
+        assert untimed_res["untimed"].gate_failure_reason == "near_duplicate_copy"
+
+        disabled_res = score_forecast_submissions(
+            challenge,
+            subs,
+            outcomes,
+            baseline,
+            config=cfg.model_copy(update={"near_duplicate_l1_threshold": 0.0}),
+        )
+        assert disabled_res["copycat"].passed_gates is True
+        assert disabled_res["copycat"].score > 0.0

@@ -24,7 +24,27 @@ from subnet.cohort_store import (
     CohortStore,
     normalize_brand_slug,
     sign_challenge_snapshot,
+    sign_outcome_snapshot,
     verify_challenge_signature,
+    verify_outcome_signature,
+)
+from subnet.mercari import MOCK_ANCHOR_TIMESTAMP, build_mercari_url
+from subnet.protocol import (
+    ForecastChallenge,
+    ForecastItem,
+    ItemCondition,
+    ItemForecast,
+    ItemOutcome,
+    PricingMode,
+    compute_commitment_hash,
+    compute_outcome_snapshot_hash,
+    compute_snapshot_hash,
+)
+from subnet.rescore import audit_record
+from subnet.scoring import (
+    ForecastScoringConfig,
+    MinerForecastSubmission,
+    score_forecast_submissions,
 )
 
 
@@ -629,3 +649,142 @@ def test_sample_resolved_backtest_cohort_holdout_only(tmp_path: Path) -> None:
     )
     assert len(all_items) == 48
     assert {it["item_id"] for it in all_items} & train_ids
+
+
+def test_outcome_snapshot_hash_signature_and_rescore_tamper_detection(tmp_path: Path) -> None:
+    """Outcome hash/signature detect tampering and rescore.py replays V2.1 records cleanly."""
+    val_wallet = bt.Wallet(path=str(tmp_path), name="val_out", hotkey="val_hk")
+    val_wallet.create_new_coldkey(n_words=12, use_password=False, overwrite=True)
+    val_wallet.create_new_hotkey(n_words=12, use_password=False, overwrite=True)
+
+    other_wallet = bt.Wallet(path=str(tmp_path), name="other_out", hotkey="other_hk")
+    other_wallet.create_new_coldkey(n_words=12, use_password=False, overwrite=True)
+    other_wallet.create_new_hotkey(n_words=12, use_password=False, overwrite=True)
+
+    cohort_id = "cohort-v21-outcome-01"
+    item_ids = [f"m7000000000{i}" for i in range(4)]
+    outcomes_list = [
+        ItemOutcome(
+            item_id=item_id,
+            sold_within_horizon=(idx < 2),
+            clearing_price_jpy=18000 if idx < 2 else 20000,
+            resolved_at=MOCK_ANCHOR_TIMESTAMP + 72 * 3600,
+            resolution_error=False,
+        )
+        for idx, item_id in enumerate(item_ids)
+    ]
+
+    # Canonical hash is order-independent and changes on any outcome mutation.
+    hash_a = compute_outcome_snapshot_hash(outcomes_list)
+    hash_b = compute_outcome_snapshot_hash(list(reversed(outcomes_list)))
+    assert hash_a == hash_b
+    tampered_outcomes = [
+        outcomes_list[0].model_copy(update={"clearing_price_jpy": 18001}),
+        *outcomes_list[1:],
+    ]
+    assert compute_outcome_snapshot_hash(tampered_outcomes) != hash_a
+
+    out_hash, out_hotkey, out_sig = sign_outcome_snapshot(
+        cohort_id, outcomes_list, val_wallet
+    )
+    assert out_hash == hash_a
+    assert out_hotkey == val_wallet.hotkey.ss58_address
+    assert verify_outcome_signature(cohort_id, out_hash, out_hotkey, out_sig) is True
+    assert verify_outcome_signature("wrong-cohort", out_hash, out_hotkey, out_sig) is False
+    assert (
+        verify_outcome_signature(
+            cohort_id, out_hash, other_wallet.hotkey.ss58_address, out_sig
+        )
+        is False
+    )
+    assert verify_outcome_signature(cohort_id, "0" * 64, out_hotkey, out_sig) is False
+    assert verify_outcome_signature(cohort_id, out_hash, out_hotkey, "bad_sig") is False
+
+    # End-to-end rescore.py V2.1 replay and tamper detection.
+    items = [
+        ForecastItem(
+            item_id=item_id,
+            url=build_mercari_url(item_id),
+            title=f"Kapital Jacket {idx}",
+            brand="Kapital",
+            category="Outerwear",
+            condition=ItemCondition.GOOD,
+            size="M",
+            listed_price_jpy=20000,
+            snapshot_timestamp=MOCK_ANCHOR_TIMESTAMP,
+            pricing_mode=PricingMode.FIXED_PRICE,
+        )
+        for idx, item_id in enumerate(item_ids)
+    ]
+    challenge = ForecastChallenge(
+        cohort_id=cohort_id,
+        created_at=MOCK_ANCHOR_TIMESTAMP,
+        items=items,
+        snapshot_hash=compute_snapshot_hash(items),
+        data_origin="synthetic_simulation",
+        pricing_mode=PricingMode.FIXED_PRICE,
+    )
+    challenge = sign_challenge_snapshot(challenge, val_wallet)
+
+    outcomes_map = {o.item_id: o for o in outcomes_list}
+    baseline = {item.item_id: (0.5, 20000) for item in items}
+    forecasts = [
+        ItemForecast(
+            item_id=o.item_id,
+            sale_prob_72h=0.85 if o.sold_within_horizon else 0.15,
+            predicted_price_jpy=o.clearing_price_jpy,
+        )
+        for o in outcomes_list
+    ]
+    hk = "5MinerHonestV21"
+    salt = "salt-v21"
+    sub = MinerForecastSubmission(
+        miner_hotkey=hk,
+        commitment_hash=compute_commitment_hash(cohort_id, hk, salt, forecasts),
+        committed_at=MOCK_ANCHOR_TIMESTAMP + 10,
+        salt=salt,
+        forecasts=forecasts,
+    )
+    cfg = ForecastScoringConfig.production_v2()
+    res = score_forecast_submissions(challenge, [sub], outcomes_map, baseline, config=cfg)
+
+    record = {
+        "schema_version": "forecast_v2",
+        "round_id": 1,
+        "challenge": challenge.model_dump(mode="json"),
+        "outcomes": {k: v.model_dump(mode="json") for k, v in outcomes_map.items()},
+        "outcome_snapshot_hash": out_hash,
+        "outcome_validator_hotkey": out_hotkey,
+        "outcome_validator_signature": out_sig,
+        "baseline_estimates": {k: list(v) for k, v in baseline.items()},
+        "scoring_config": cfg.model_dump(mode="json"),
+        "pricing_mode": PricingMode.FIXED_PRICE.value,
+        "miners": [
+            {
+                "miner_hotkey": hk,
+                "submission": sub.model_dump(mode="json"),
+                "commitment_verified": True,
+                "scoring_result": res[hk].model_dump(mode="json"),
+            }
+        ],
+        "weights": [1.0],
+    }
+
+    checked, mismatches = audit_record(record)
+    assert (checked, mismatches) == (1, 0)
+
+    # Tampering outcome_snapshot_hash triggers mismatch.
+    bad_hash_record = {**record, "outcome_snapshot_hash": "f" * 64}
+    assert audit_record(bad_hash_record)[1] >= 1
+
+    # Tampering outcome_validator_signature triggers mismatch.
+    bad_sig_record = {**record, "outcome_validator_signature": "00" * 64}
+    assert audit_record(bad_sig_record)[1] >= 1
+
+    # Tampering resolved clearing_price_jpy triggers outcome_snapshot_hash mismatch.
+    tampered_outcomes_dict = {
+        k: v.model_dump(mode="json") for k, v in outcomes_map.items()
+    }
+    tampered_outcomes_dict[item_ids[0]]["clearing_price_jpy"] = 19999
+    bad_outcome_record = {**record, "outcomes": tampered_outcomes_dict}
+    assert audit_record(bad_outcome_record)[1] >= 1

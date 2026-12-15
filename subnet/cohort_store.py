@@ -19,7 +19,12 @@ from subnet.mercari import (
     normalize_condition,
     refine_category,
 )
-from subnet.protocol import ITEM_ID_PATTERN, ListingStatus
+from subnet.protocol import (
+    ITEM_ID_PATTERN,
+    ItemOutcome,
+    ListingStatus,
+    compute_outcome_snapshot_hash,
+)
 from subnet.scoring import normalize_brand_text
 
 _SOLD_STATUSES = ("ITEM_STATUS_SOLD_OUT", "ITEM_STATUS_TRADING", "sold")
@@ -212,6 +217,56 @@ def verify_challenge_signature(challenge: Any) -> bool:
             sig_str = sig_str[2:]
         sig_bytes = bytes.fromhex(sig_str)
         keypair = _keypair_for_ss58(str(hotkey))
+        return bool(keypair.verify(payload, sig_bytes))
+    except Exception:
+        return False
+
+
+def _outcome_sign_payload(cohort_id: str, outcome_snapshot_hash: str) -> str:
+    if not cohort_id or not outcome_snapshot_hash:
+        raise ValueError(
+            "cohort_id and outcome_snapshot_hash are required for outcome signing."
+        )
+    return f"{cohort_id}|outcomes|{outcome_snapshot_hash}"
+
+
+def sign_outcome_snapshot(
+    cohort_id: str,
+    outcomes: Sequence[ItemOutcome],
+    wallet: bt.Wallet,
+) -> tuple[str, str, str]:
+    """Sign resolved outcomes with the validator's hotkey, returning (hash, hotkey, sig)."""
+    outcome_snapshot_hash = compute_outcome_snapshot_hash(outcomes)
+    payload = _outcome_sign_payload(cohort_id, outcome_snapshot_hash).encode("utf-8")
+    sig_hex = bytes(wallet.hotkey.sign(payload)).hex()
+    hotkey = str(wallet.hotkey.ss58_address)
+    return outcome_snapshot_hash, hotkey, sig_hex
+
+
+def verify_outcome_signature(
+    cohort_id: str,
+    outcome_snapshot_hash: str,
+    validator_hotkey: str,
+    validator_signature: str,
+) -> bool:
+    """Verify the validator hotkey signature over a resolved outcome snapshot."""
+    if (
+        not cohort_id
+        or not outcome_snapshot_hash
+        or not validator_hotkey
+        or not validator_signature
+    ):
+        return False
+
+    try:
+        payload = _outcome_sign_payload(cohort_id, outcome_snapshot_hash).encode(
+            "utf-8"
+        )
+        sig_str = str(validator_signature).strip()
+        if sig_str.startswith(("0x", "0X")):
+            sig_str = sig_str[2:]
+        sig_bytes = bytes.fromhex(sig_str)
+        keypair = _keypair_for_ss58(str(validator_hotkey))
         return bool(keypair.verify(payload, sig_bytes))
     except Exception:
         return False
