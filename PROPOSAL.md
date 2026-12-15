@@ -131,6 +131,7 @@ bittensor-hackathon/
 | Cohorte de démonstration (`./scripts/demo.sh`) | **200** annonces tirées aléatoirement dans le *holdout* |
 | `./scripts/demo.sh` (3 tirages consécutifs + `--round-seed 42`) | `honest` = **0,120969 / 0,117279 / 0,121934** (et **0,175653** avec `--round-seed 42`, `beat_baseline=True`, poids **1,0**) ; `baseline` = `copycat` = `liar` = **0,0** ; **`0 mismatches`** |
 | Stabilité hors-échantillon (300 cohortes aléatoires de 200 annonces) | `honest` bat la baseline sur **300 / 300 (100,00 %)** des cohortes (score minimal **0,049038**, zéro graine fixe requise en mode Neon) |
+| Exécution on-chain Bittensor Testnet (**`NetUID 722`**) | Subnet activé (`8662540-0006`) ; mineur `UID 1` servi (`ServeAxon` `8662559-0007`) ; ronde V2 200 annonces signée `http_auth` → `honest` = **0,151894** (poids **1,0**) ; `SetWeights` (`TimelockedWeightsCommitted`) **`8662562-0008`** au bloc `0x84bdaf5c8a32daa73369e0513426cb131c440001efaa58f1b1b342127519bc39` ; rejeu `subnet.rescore` = **`0 mismatches`** |
 | Suite de tests (`poetry run pytest -v`) | **69 passed** |
 
 *Honnêteté :* l'avantage du mineur `honest` sur la baseline est modeste mais reproductible (signaux de dérive par marque et d'état calibrés sur l'apprentissage) ; le passage de 48 à **200** annonces par cohorte de démonstration élimine la variance d'échantillonnage sur de petits tirages (`300 / 300` victoires hors-échantillon).

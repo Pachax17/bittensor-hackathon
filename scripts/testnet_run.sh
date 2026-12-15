@@ -70,7 +70,7 @@ if [[ "$START_MINER" == "1" ]]; then
   MINER_PID="$!"
 
   ready=0
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 150); do
     if ! kill -0 "$MINER_PID" >/dev/null 2>&1; then
       echo "Error: Testnet miner exited early. Log ($MINER_LOG):" >&2
       cat "$MINER_LOG" >&2 || true
@@ -83,7 +83,7 @@ if [[ "$START_MINER" == "1" ]]; then
     sleep 0.5
   done
   if [[ "$ready" -ne 1 ]]; then
-    echo "Error: Testnet miner failed /health check within 30s. Log ($MINER_LOG):" >&2
+    echo "Error: Testnet miner failed /health check within 75s. Log ($MINER_LOG):" >&2
     cat "$MINER_LOG" >&2 || true
     exit 1
   fi

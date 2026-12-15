@@ -196,8 +196,8 @@ Endpoints:
 | Parameter | Value |
 | --- | --- |
 | Network | `test` (Bittensor Testnet) |
-| NetUID | `722` (registered at block `8661469`, `state=registered`, `commit_reveal_weights_enabled=True`, `min_allowed_weights=1`) |
+| NetUID | `722` (registered at block `8661469`; activated via `hparams start` extrinsic `8662540-0006`, block `0x7ec0a7223672f50af76d4d8519aabd02740e3595d99f9ef8b979315e21c251a0`; `commit_reveal_weights_enabled=True`, `min_allowed_weights=1`) |
 | Validator Coldkey / UID 0 Hotkey | `mekke-validator` (`5HbABCy4JokQaCaGwVGaMNfBMviJkpY2gvaRJw5nWughC8AZ` / `5FhQAUu9hVdf1U8ZyC4S8kYJzWtBvwwBJMwueadhcyPAHyFj`) |
-| Miner Coldkey / Hotkey | `mekke-miner` (`5F1Ad9LAQrtUx4qcyMvbM7QEcLZTr1Rs1ajJ2nKdLNjZLNnp` / `5CMZXvP9UJKKLP6VqvKzyh5jk42bSmEL58rdVnRnnyy9dYQT`) |
-| Set-Weights Tx / Block | Pending first `NETUID=722 START_MINER=1 ./scripts/testnet_run.sh --once` run |
-| Audit Rescore (`mismatches`) | `0` (verified locally via `subnet.rescore`; Testnet log auto-audited at end of `testnet_run.sh`) |
+| Miner Coldkey / UID 1 Hotkey | `mekke-miner` (`5F1Ad9LAQrtUx4qcyMvbM7QEcLZTr1Rs1ajJ2nKdLNjZLNnp` / `5CMZXvP9UJKKLP6VqvKzyh5jk42bSmEL58rdVnRnnyy9dYQT`, `ServeAxon` extrinsic `8662559-0007`) |
+| V2 On-Chain Round (`SetWeights` Tx / Block) | Extrinsic `8662562-0008` (`TimelockedWeightsCommitted`, `reveal_round=34831910`), block `0x84bdaf5c8a32daa73369e0513426cb131c440001efaa58f1b1b342127519bc39` (`UID 1` score `0.151894`, `beat_baseline=True`, weight `1.0`) |
+| Audit Rescore (`mismatches`) | `0` (`Audit complete: files=1 rounds=1 miner_evals=1 mismatches=0` on Testnet log `logs/testnet/validator-20261215T003507Z.jsonl`) |

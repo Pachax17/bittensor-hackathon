@@ -109,6 +109,7 @@ try:
     miner_uid = str(hotkeys.index(miner_hk)) if miner_hk in hotkeys else ""
     val_bal = sub.read("balance", coldkey_ss58=val_ck).tao
     miner_bal = sub.read("balance", coldkey_ss58=miner_ck).tao
+    subnet_state = str(sub.read("subnet_state", netuid=netuid)).lower()
     print(f"VAL_CK={val_ck}")
     print(f"VAL_HK={val_hk}")
     print(f"VAL_UID={val_uid}")
@@ -117,6 +118,7 @@ try:
     print(f"MINER_HK={miner_hk}")
     print(f"MINER_UID={miner_uid}")
     print(f"MINER_BAL={miner_bal:.9f}")
+    print(f"SUBNET_STATE={subnet_state}")
 finally:
     sub.close()
 PY
@@ -126,12 +128,14 @@ VAL_UID=""
 MINER_UID=""
 MINER_CK=""
 MINER_BAL="0"
+SUBNET_STATE=""
 while IFS='=' read -r k v; do
   case "$k" in
     VAL_UID) VAL_UID="$v" ;;
     MINER_UID) MINER_UID="$v" ;;
     MINER_CK) MINER_CK="$v" ;;
     MINER_BAL) MINER_BAL="$v" ;;
+    SUBNET_STATE) SUBNET_STATE="$v" ;;
   esac
 done <<< "$STATE_LINES"
 
@@ -172,11 +176,15 @@ fi
 # 9. Check subnet start eligibility and optionally start emissions schedule
 $BTCLI_BIN hparams check-start --netuid "$NETUID" --network "$NETWORK" || true
 if [[ "$START_SUBNET" == "1" ]]; then
-  $BTCLI_BIN hparams start --netuid "$NETUID" --wallet "$WALLET_NAME" --network "$NETWORK"
+  if [[ "$SUBNET_STATE" == *"started"* ]]; then
+    echo "Subnet $NETUID is already started (skipping hparams start)."
+  else
+    $BTCLI_BIN hparams start --netuid "$NETUID" --wallet "$WALLET_NAME" --network "$NETWORK"
+  fi
 fi
 
 echo "Setup complete. Metagraph for NetUID $NETUID:"
-$BTCLI_BIN subnet metagraph --netuid "$NETUID" --network "$NETWORK"
+$BTCLI_BIN subnet metagraph "$NETUID" --network "$NETWORK"
 echo ""
 echo "Next (run V2 on-chain validation + ServeAxon + SetWeights + rescore):"
 echo "  NETUID=$NETUID START_MINER=1 ./scripts/testnet_run.sh --once"
