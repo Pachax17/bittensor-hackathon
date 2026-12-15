@@ -1,0 +1,37 @@
+[Unit]
+Description=Mekke Resale Intelligence Validator (Bittensor Testnet NetUID 722)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mekke
+Group=mekke
+WorkingDirectory=/opt/mekke/bittensor-hackathon
+EnvironmentFile=-/opt/mekke/bittensor-hackathon/.env
+# Add --backtest-cohort for continuous historical holdout scoring in addition to prospective 72h cohorts.
+ExecStart=/home/mekke/.local/bin/poetry run python -m subnet.validator \
+  --v2 \
+  --onchain \
+  --live \
+  --discover-metagraph \
+  --sign-requests \
+  --network test \
+  --netuid 722 \
+  --wallet-name mekke-validator \
+  --wallet-hotkey default \
+  --cohort-size 200 \
+  --horizon-hours 72.0 \
+  --interval 300 \
+  --log-dir logs/testnet \
+  --db-path data/cohorts.db \
+  --baseline-path data/public_baseline.json
+Restart=always
+RestartSec=15
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

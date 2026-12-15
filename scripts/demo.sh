@@ -32,15 +32,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
-MODES=("honest" "baseline" "copycat" "liar")
-PORTS=(8001 8002 8003 8004)
+MODES=("honest" "tabular" "baseline" "jitter_copycat" "liar")
+PORTS=(8001 8002 8003 8004 8005)
+MINER_URLS=(
+  "http://127.0.0.1:8001"
+  "http://127.0.0.1:8002"
+  "http://127.0.0.1:8003"
+  "http://127.0.0.1:8004"
+  "http://127.0.0.1:8005"
+)
 
-echo "Starting 4 V2 miners ($MODE_FLAG: honest, baseline, copycat, liar) on ports 8001..8004..."
+echo "Starting 5 V2.1 miners ($MODE_FLAG: honest, tabular, baseline, jitter_copycat, liar) on ports 8001..8005..."
 for i in "${!MODES[@]}"; do
   mode="${MODES[$i]}"
   port="${PORTS[$i]}"
   extra_args=()
-  if [[ "$mode" == "copycat" ]]; then
+  if [[ "$mode" == "copycat" || "$mode" == "jitter_copycat" ]]; then
     extra_args+=(--copy-from "http://127.0.0.1:8001")
   fi
   "$POETRY_BIN" run python -m subnet.miner \
@@ -68,7 +75,7 @@ for port in "${PORTS[@]}"; do
     exit 1
   fi
 done
-echo "All 4 miners healthy."
+echo "All 5 miners healthy."
 
 DEMO_COHORT_SIZE="${DEMO_COHORT_SIZE:-200}"
 VAL_EXTRA_ARGS=()
@@ -78,12 +85,14 @@ elif [[ ! -f "data/cohorts.db" ]]; then
   VAL_EXTRA_ARGS+=(--round-seed 42)
 fi
 
-echo "Running V2 Commit-Reveal validator (--v2 --backtest-cohort --cohort-size ${DEMO_COHORT_SIZE} --once $MODE_FLAG ${VAL_EXTRA_ARGS[*]:-})..."
+echo "Running V2.1 Commit-Reveal validator (--v2 --backtest-cohort --cohort-size ${DEMO_COHORT_SIZE} --once $MODE_FLAG ${VAL_EXTRA_ARGS[*]:-})..."
 "$POETRY_BIN" run python -m subnet.validator \
   --v2 \
   --backtest-cohort \
   --cohort-size "$DEMO_COHORT_SIZE" \
   --once \
+  --timeout 30 \
+  --miners "${MINER_URLS[@]}" \
   "$MODE_FLAG" \
   --log-dir "$LOG_DIR" \
   ${VAL_EXTRA_ARGS[@]+"${VAL_EXTRA_ARGS[@]}"}
@@ -94,10 +103,18 @@ if [[ -z "$LATEST_LOG" ]]; then
   exit 1
 fi
 
+ROUND_SEED_USED="$("$POETRY_BIN" run python -c 'import json,sys; print(json.loads(open(sys.argv[1]).read().splitlines()[-1])["round_seed"])' "$LATEST_LOG")"
+
+echo "Running inter-validator agreement check against ports 8001..8005 (round_seed=${ROUND_SEED_USED})..."
+"$POETRY_BIN" run python -m scripts.validator_agreement \
+  --miner-urls "${MINER_URLS[@]}" \
+  --cohort-size "$DEMO_COHORT_SIZE" \
+  --round-seed "$ROUND_SEED_USED"
+
 echo "Auditing log file: $LATEST_LOG"
 "$POETRY_BIN" run python -m subnet.rescore "$LATEST_LOG"
 
-echo "Verifying V2 anti-cheat ordering (honest > 0, baseline == copycat == liar == 0.0)..."
+echo "Verifying V2.1 anti-cheat ordering (honest > tabular > 0.0 == baseline == jitter_copycat == liar)..."
 "$POETRY_BIN" run python - "$LATEST_LOG" <<'PY'
 import json
 import sys
@@ -110,7 +127,7 @@ latest = records[-1]
 assert latest.get("schema_version") == "forecast_v2", f"Unexpected schema_version: {latest.get('schema_version')}"
 
 miners = latest["miners"]
-assert len(miners) == 4, f"Expected 4 miners, got {len(miners)}"
+assert len(miners) == 5, f"Expected 5 miners, got {len(miners)}"
 
 for m in miners:
     sr = m["scoring_result"]
@@ -120,10 +137,11 @@ for m in miners:
         f"beat_baseline={sr['beat_baseline']} reason={sr['gate_failure_reason']}"
     )
 
-honest_sr, baseline_sr, copycat_sr, liar_sr = [m["scoring_result"] for m in miners]
-assert honest_sr["score"] > 0.0 and honest_sr["beat_baseline"] is True, f"honest failed: {honest_sr}"
+honest_sr, tabular_sr, baseline_sr, jitter_sr, liar_sr = [m["scoring_result"] for m in miners]
+assert honest_sr["score"] > tabular_sr["score"] > 0.0, f"expected honest > tabular > 0.0: honest={honest_sr}, tabular={tabular_sr}"
+assert honest_sr["beat_baseline"] is True and tabular_sr["beat_baseline"] is True
 assert baseline_sr["score"] == 0.0 and baseline_sr["gate_failure_reason"] == "below_or_equal_public_baseline", f"baseline unexpected: {baseline_sr}"
-assert copycat_sr["score"] == 0.0 and copycat_sr["gate_failure_reason"] == "duplicate_commitment_copy", f"copycat unexpected: {copycat_sr}"
+assert jitter_sr["score"] == 0.0 and jitter_sr["gate_failure_reason"] == "near_duplicate_copy", f"jitter_copycat unexpected: {jitter_sr}"
 assert liar_sr["score"] == 0.0 and liar_sr["gate_failure_reason"] == "invalid_commitment_hash", f"liar unexpected: {liar_sr}"
-print("V2 Demo verification passed: honest > 0.0 == baseline == copycat == liar (0.0)!")
+print("V2.1 Demo verification passed: honest > tabular > 0.0 == baseline == jitter_copycat == liar!")
 PY

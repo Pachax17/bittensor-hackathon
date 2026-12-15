@@ -738,6 +738,16 @@ def _sampled_challenge(
     )
 
 
+class _YieldingMultiAppASGITransport(_MultiAppASGITransport):
+    """Simulate realistic network I/O yield on cross-miner /predict HTTP calls."""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        import asyncio
+
+        await asyncio.sleep(0.002)
+        return await super().handle_async_request(request)
+
+
 class _MinerHttpxProxy:
     """Replace httpx inside subnet.miner so copycat /predict probes hit in-process ASGI apps."""
 
@@ -745,7 +755,7 @@ class _MinerHttpxProxy:
         self._routes = routes
 
     def AsyncClient(self, *args: object, **kwargs: object) -> httpx.AsyncClient:  # noqa: N802
-        return _REAL_ASYNC_CLIENT(transport=_MultiAppASGITransport(self._routes))
+        return _REAL_ASYNC_CLIENT(transport=_YieldingMultiAppASGITransport(self._routes))
 
     def __getattr__(self, name: str) -> object:
         return getattr(httpx, name)

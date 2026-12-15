@@ -6,6 +6,7 @@ set -euo pipefail
 #   NETUID=722 ./scripts/testnet_setup.sh
 #   CREATE_SUBNET=1 WALLET_NAME=mekke-validator ./scripts/testnet_setup.sh
 #   NETUID=722 START_SUBNET=1 WALLET_NAME=mekke-validator ./scripts/testnet_setup.sh
+#   NETUID=722 MULTI_NEURON=1 ./scripts/testnet_setup.sh   # also create/register miner-tabular, miner-baseline, miner-liar
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -14,10 +15,12 @@ NETWORK="${NETWORK:-test}"
 NETUID="${NETUID:-}"
 CREATE_SUBNET="${CREATE_SUBNET:-0}"
 START_SUBNET="${START_SUBNET:-0}"
+MULTI_NEURON="${MULTI_NEURON:-0}"
 WALLET_NAME="${WALLET_NAME:-mekke-validator}"
 MINER_WALLET_NAME="${MINER_WALLET_NAME:-mekke-miner}"
 HOTKEY_NAME="${HOTKEY_NAME:-default}"
 MINER_FUND_TAO="${MINER_FUND_TAO:-5}"
+MULTI_HOTKEYS=("miner-tabular" "miner-baseline" "miner-liar")
 
 if command -v poetry >/dev/null 2>&1; then
   POETRY_BIN="$(command -v poetry)"
@@ -47,7 +50,7 @@ if [[ -z "$NETUID" && -f "logs/testnet_subnet_created.json" ]]; then
 fi
 
 echo "=== Mekke Subnet Testnet Setup ==="
-echo "NETWORK=$NETWORK NETUID=${NETUID:-<unset>} CREATE_SUBNET=$CREATE_SUBNET START_SUBNET=$START_SUBNET WALLET_NAME=$WALLET_NAME MINER_WALLET_NAME=$MINER_WALLET_NAME HOTKEY_NAME=$HOTKEY_NAME"
+echo "NETWORK=$NETWORK NETUID=${NETUID:-<unset>} CREATE_SUBNET=$CREATE_SUBNET START_SUBNET=$START_SUBNET MULTI_NEURON=$MULTI_NEURON WALLET_NAME=$WALLET_NAME MINER_WALLET_NAME=$MINER_WALLET_NAME HOTKEY_NAME=$HOTKEY_NAME"
 
 # 1. Create validator wallet (coldkey + hotkey) if not already present
 if [[ ! -d "$HOME/.bittensor/wallets/$WALLET_NAME" ]]; then
@@ -173,6 +176,72 @@ else
     --network "$NETWORK"
 fi
 
+# 8b. Opt-in multi-neuron setup (creates & registers miner-tabular, miner-baseline, miner-liar)
+if [[ "$MULTI_NEURON" == "1" ]]; then
+  for extra_hk in "${MULTI_HOTKEYS[@]}"; do
+    if [[ ! -f "$HOME/.bittensor/wallets/$MINER_WALLET_NAME/hotkeys/$extra_hk" ]]; then
+      echo "Creating additional miner hotkey '$MINER_WALLET_NAME/$extra_hk'..."
+      $BTCLI_BIN wallet new_hotkey --wallet "$MINER_WALLET_NAME" --wallet-hotkey "$extra_hk"
+    else
+      echo "Miner hotkey '$MINER_WALLET_NAME/$extra_hk' already exists."
+    fi
+
+    EXTRA_STATE="$($PYTHON_BIN - "$NETWORK" "$NETUID" "$MINER_WALLET_NAME" "$extra_hk" <<'PY'
+import sys
+import bittensor as bt
+
+network, netuid_s, miner_name, hk_name = sys.argv[1:5]
+netuid = int(netuid_s)
+w = bt.Wallet(name=miner_name, hotkey=hk_name)
+ck = w.coldkeypub.ss58_address
+hk = w.hotkey.ss58_address
+sub = bt.Subtensor(network=network)
+try:
+    mg = sub._call(bt.metagraph.fetch(sub._client, netuid))
+    hotkeys = [n.hotkey for n in mg.neurons] if mg is not None else []
+    uid = str(hotkeys.index(hk)) if hk in hotkeys else ""
+    bal = sub.read("balance", coldkey_ss58=ck).tao
+    print(f"UID={uid}")
+    print(f"CK={ck}")
+    print(f"BAL={bal:.9f}")
+finally:
+    sub.close()
+PY
+)"
+    EXTRA_UID=""
+    EXTRA_CK=""
+    EXTRA_BAL="0"
+    while IFS='=' read -r k v; do
+      case "$k" in
+        UID) EXTRA_UID="$v" ;;
+        CK) EXTRA_CK="$v" ;;
+        BAL) EXTRA_BAL="$v" ;;
+      esac
+    done <<< "$EXTRA_STATE"
+
+    if [[ -n "$EXTRA_UID" ]]; then
+      echo "Miner '$MINER_WALLET_NAME/$extra_hk' already registered on NetUID $NETUID as UID $EXTRA_UID (skipping register)."
+    else
+      NEEDS_EXTRA_FUND="$($PYTHON_BIN -c "print('1' if float('$EXTRA_BAL') < 2.0 else '0')")"
+      if [[ "$NEEDS_EXTRA_FUND" == "1" ]]; then
+        echo "Transferring ${MINER_FUND_TAO} TAO from '$WALLET_NAME' to '$EXTRA_CK' for '$MINER_WALLET_NAME/$extra_hk'..."
+        $BTCLI_BIN wallet transfer \
+          --wallet "$WALLET_NAME" \
+          --dest "$EXTRA_CK" \
+          --amount "$MINER_FUND_TAO" \
+          --network "$NETWORK" \
+          --no-mev-shield
+      fi
+      echo "Registering miner '$MINER_WALLET_NAME/$extra_hk' on NetUID $NETUID..."
+      $BTCLI_BIN subnet register \
+        --netuid "$NETUID" \
+        --wallet "$MINER_WALLET_NAME" \
+        --wallet-hotkey "$extra_hk" \
+        --network "$NETWORK"
+    fi
+  done
+fi
+
 # 9. Check subnet start eligibility and optionally start emissions schedule
 $BTCLI_BIN hparams check-start --netuid "$NETUID" --network "$NETWORK" || true
 if [[ "$START_SUBNET" == "1" ]]; then
@@ -188,3 +257,7 @@ $BTCLI_BIN subnet metagraph "$NETUID" --network "$NETWORK"
 echo ""
 echo "Next (run V2 on-chain validation + ServeAxon + SetWeights + rescore):"
 echo "  NETUID=$NETUID START_MINER=1 ./scripts/testnet_run.sh --once"
+if [[ "$MULTI_NEURON" == "1" ]]; then
+  echo "Multi-neuron test (ports 8001 + 8091..8093):"
+  echo "  NETUID=$NETUID START_MINER=1 START_MULTI_MINERS=1 ./scripts/testnet_run.sh --once"
+fi
