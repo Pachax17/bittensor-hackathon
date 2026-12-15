@@ -613,3 +613,262 @@ def test_v2_copycat_earliest_commit_wins_only_original_is_paid(tmp_path: Path) -
     assert results["early-clone"].score > 0.0
     assert results["late-original"].score == 0.0
     assert results["late-original"].gate_failure_reason == "duplicate_commitment_copy"
+
+
+def test_public_feature_priors_privacy() -> None:
+    """data/public_feature_priors.json contains strictly anonymized numeric aggregates."""
+    import json
+    import re
+
+    priors_path = Path("data/public_feature_priors.json")
+    assert priors_path.exists(), "data/public_feature_priors.json must exist and be tracked."
+    raw_text = priors_path.read_text(encoding="utf-8")
+
+    assert not re.search(r"\bm\d{8,}\b", raw_text)
+    assert not re.search(r"https?://", raw_text, re.IGNORECASE)
+
+    payload = json.loads(raw_text)
+    assert payload["schema_version"] == "public_feature_priors_v1"
+    assert payload["train_records"] > 0
+    assert {"sell_rate_72h", "recent_sell_rate_72h", "median_price_jpy", "iqr_price_jpy"}.issubset(
+        payload["global_stats"].keys()
+    )
+    assert len(payload["brands"]) >= 1
+    assert len(payload["conditions"]) >= 1
+    assert len(payload["price_tiers"]) >= 1
+
+    forbidden_keys = {"title", "title_en", "item_id", "source_item_id", "url", "seller", "nlp_token_log_odds"}
+
+    def _walk(node: object) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                assert k not in forbidden_keys
+                _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(payload)
+
+
+def test_v21_out_of_sample_honest_gt_tabular_and_jitter_copycat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V2.1 out-of-sample: honest > tabular > 0 == baseline == copycat == jitter_copycat == liar."""
+    import httpx
+    import subnet.miner as miner_module
+    from subnet.miner import (
+        HonestTrainCalibrator,
+        MinerMode,
+        PublicFeaturePriors,
+        compute_v2_forecasts,
+        create_app,
+    )
+    from subnet.scoring import ForecastScoringConfig
+
+    # 1. Deterministic seeded empirical store with drift + brand*condition*tier + title tokens
+    db_path = tmp_path / "adv_v21.db"
+    store = CohortStore(db_path=db_path)
+    start = datetime(2026, 8, 1, 10, 0, tzinfo=timezone.utc)
+    rng_seed = random.Random(123)
+    rows = []
+    for i in range(400):
+        is_recent = i >= 240
+        brand = "Needles" if i % 2 == 0 else "Visvim"
+        cond = _V2_CONDITIONS[i % len(_V2_CONDITIONS)]
+        listed = 8000 if (i % 3 == 0) else 28000
+        has_hot_tok = (i % 4 == 0)
+        title = f"{brand} Mohair Cardigan {i}" if has_hot_tok else f"{brand} Item {i}"
+        p_true = 0.35
+        if cond in {"new", "like_new"}:
+            p_true += 0.16
+        if listed < 10000:
+            p_true += 0.12
+        if is_recent and brand == "Needles":
+            p_true += 0.15
+        if has_hot_tok:
+            p_true += 0.22
+        sold = rng_seed.random() < min(0.92, max(0.08, p_true))
+        first_seen = start + timedelta(hours=4 * i)
+        rows.append(
+            {
+                "source_item_id": f"m4{i:010d}",
+                "brand": brand,
+                "category": "Knitwear" if has_hot_tok else "Bottoms",
+                "title": title,
+                "condition": cond,
+                "size": "3" if (has_hot_tok or (i % 5 == 0)) else "XS",
+                "listed_price_jpy": listed,
+                "sold_within_72h": sold,
+                "clearing_price_jpy": int(round(listed * 0.94)) if sold else listed,
+                "first_seen_at": first_seen.isoformat(),
+                "resolved_at": (first_seen + timedelta(hours=72)).isoformat(),
+                "data_origin": "neon_production",
+            }
+        )
+    assert store.upsert_historical_records(rows) == 400
+
+    train = store.load_chronological_split(split="train")
+    baseline = PublicBaseline.fit_from_records(train, source="neon_production")
+    priors = PublicFeaturePriors.fit_from_records(train, source="neon_production")
+    calibrator = HonestTrainCalibrator.from_records(train, source="neon_production")
+    assert calibrator is not None
+
+    async def _run_round(
+        active_store: CohortStore,
+        active_baseline: PublicBaseline,
+        active_priors: PublicFeaturePriors,
+        active_calibrator: HonestTrainCalibrator,
+        cohort_size: int,
+        seed: int,
+    ) -> dict[str, object]:
+        cid = f"v21-adv-{seed}"
+        raw_items, raw_outcomes, origin = active_store.sample_resolved_backtest_cohort(
+            cid, size=cohort_size, seed=seed, holdout_only=True
+        )
+        items = [ForecastItem.model_validate(raw) for raw in raw_items]
+        outcomes = {o["item_id"]: ItemOutcome.model_validate(o) for o in raw_outcomes}
+        challenge = ForecastChallenge(
+            cohort_id=cid,
+            created_at=1_800_000_000,
+            items=items,
+            snapshot_hash=compute_snapshot_hash(items),
+            data_origin=origin,
+        )
+        base_est = {
+            it.item_id: (
+                active_baseline.predict_item(it.brand, it.category, it.listed_price_jpy).sale_prob_72h,
+                active_baseline.predict_item(it.brand, it.category, it.listed_price_jpy).expected_price_jpy,
+            )
+            for it in items
+        }
+
+        honest_app = create_app(
+            mode=MinerMode.HONEST,
+            offline_mode=True,
+            baseline=active_baseline,
+            priors=active_priors,
+            calibrator=active_calibrator,
+            db_path=None,
+        )
+        victim_transport = httpx.ASGITransport(app=honest_app)
+        real_async_client = httpx.AsyncClient
+
+        class _CopyProxy:
+            def AsyncClient(self, *args: object, **kwargs: object) -> httpx.AsyncClient:  # noqa: N802
+                return real_async_client(transport=victim_transport)
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(httpx, name)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(miner_module, "httpx", _CopyProxy())
+            honest_vec = await compute_v2_forecasts(
+                challenge, MinerMode.HONEST, active_baseline, calibrator=active_calibrator
+            )
+            tabular_vec = await compute_v2_forecasts(
+                challenge, MinerMode.TABULAR, active_baseline, priors=active_priors
+            )
+            baseline_vec = await compute_v2_forecasts(
+                challenge, MinerMode.BASELINE, active_baseline
+            )
+            copycat_vec = await compute_v2_forecasts(
+                challenge,
+                MinerMode.COPYCAT,
+                active_baseline,
+                copy_from_url="http://victim",
+            )
+            jitter_vec = await compute_v2_forecasts(
+                challenge,
+                MinerMode.JITTER_COPYCAT,
+                active_baseline,
+                copy_from_url="http://victim",
+            )
+
+        mean_l1 = sum(abs(j.sale_prob_72h - h.sale_prob_72h) for j, h in zip(jitter_vec, honest_vec)) / len(honest_vec)
+        assert 0.0 < mean_l1 <= 0.005
+
+        liar_tampered = [
+            f.model_copy(
+                update={
+                    "sale_prob_72h": 0.99 if f.sale_prob_72h < 0.9 else 0.01,
+                    "predicted_price_jpy": max(500, int(round(f.predicted_price_jpy * 1.45))),
+                }
+            )
+            for f in honest_vec
+        ]
+
+        def _sub(hk: str, comm: list[ItemForecast], rev: list[ItemForecast], ts: int) -> MinerForecastSubmission:
+            salt = f"salt-{hk}"
+            return MinerForecastSubmission(
+                miner_hotkey=hk,
+                commitment_hash=compute_commitment_hash(cid, hk, salt, comm),
+                committed_at=ts,
+                salt=salt,
+                forecasts=rev,
+            )
+
+        submissions = [
+            _sub("honest", honest_vec, honest_vec, 1000),
+            _sub("tabular", tabular_vec, tabular_vec, 1001),
+            _sub("baseline", baseline_vec, baseline_vec, 1002),
+            _sub("copycat", copycat_vec, copycat_vec, 1003),
+            _sub("jitter_copycat", jitter_vec, jitter_vec, 1004),
+            _sub("liar", honest_vec, liar_tampered, 1005),
+        ]
+        return score_forecast_submissions(
+            challenge,
+            submissions,
+            outcomes,
+            base_est,
+            config=ForecastScoringConfig.production_v2(),
+        )
+
+    res_seeded = asyncio.run(_run_round(store, baseline, priors, calibrator, cohort_size=40, seed=5))
+    assert res_seeded["honest"].score > res_seeded["tabular"].score > 0.0
+    assert res_seeded["honest"].brier_skill > res_seeded["tabular"].brier_skill > 0.0
+    assert res_seeded["baseline"].score == 0.0
+    assert res_seeded["baseline"].gate_failure_reason == "below_or_equal_public_baseline"
+    assert res_seeded["copycat"].score == 0.0
+    assert res_seeded["copycat"].gate_failure_reason == "duplicate_commitment_copy"
+    assert res_seeded["jitter_copycat"].score == 0.0
+    assert res_seeded["jitter_copycat"].gate_failure_reason == "near_duplicate_copy"
+    assert res_seeded["liar"].score == 0.0
+    assert res_seeded["liar"].gate_failure_reason == "invalid_commitment_hash"
+
+    # 2. If real Neon CohortStore exists locally, also verify on 20% Neon holdout cohort.
+    real_db = Path("data/cohorts.db")
+    if real_db.exists():
+        real_store = CohortStore(db_path=real_db)
+        real_baseline = PublicBaseline.load_json("data/public_baseline.json")
+        real_priors = PublicFeaturePriors.load_json("data/public_feature_priors.json")
+        real_cal = HonestTrainCalibrator.from_json("data/miner_nlp_calibration.json")
+        assert real_cal is not None
+        res_real = asyncio.run(
+            _run_round(real_store, real_baseline, real_priors, real_cal, cohort_size=128, seed=2)
+        )
+        assert res_real["honest"].score > res_real["tabular"].score > 0.0
+        assert res_real["honest"].brier_skill > res_real["tabular"].brier_skill > 0.0
+        assert res_real["baseline"].score == 0.0
+        assert res_real["copycat"].score == 0.0
+        assert res_real["copycat"].gate_failure_reason == "duplicate_commitment_copy"
+        assert res_real["jitter_copycat"].score == 0.0
+        assert res_real["jitter_copycat"].gate_failure_reason == "near_duplicate_copy"
+        assert res_real["liar"].score == 0.0
+        assert res_real["liar"].gate_failure_reason == "invalid_commitment_hash"
+
+
+def test_quickstart_miner_self_test() -> None:
+    """examples/quickstart_miner.py --self-test runs cleanly and exits 0."""
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "examples/quickstart_miner.py", "--self-test"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "[self-test] OK" in proc.stdout

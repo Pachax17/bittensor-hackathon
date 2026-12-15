@@ -1,0 +1,231 @@
+{
+  "schema_version": "public_feature_priors_v1",
+  "source": "neon_production",
+  "generated_at": "2026-12-15T21:35:07.632914+00:00",
+  "train_records": 67351,
+  "global_stats": {
+    "sell_rate_72h": 0.548722,
+    "recent_sell_rate_72h": 0.614681,
+    "median_price_jpy": 17800,
+    "q25_price_jpy": 8500,
+    "q75_price_jpy": 33000,
+    "iqr_price_jpy": 24500,
+    "median_clearing_ratio": 1.0
+  },
+  "brands": {
+    "ann demeulemeester": {
+      "count": 880,
+      "sold_72h": 330,
+      "sell_rate_72h": 0.375,
+      "recent_sell_rate_72h": 0.453016,
+      "median_price_jpy": 32000,
+      "q25_price_jpy": 20000,
+      "q75_price_jpy": 59000,
+      "iqr_price_jpy": 39000,
+      "median_clearing_ratio": 1.0
+    },
+    "comme des garcons": {
+      "count": 7918,
+      "sold_72h": 3200,
+      "sell_rate_72h": 0.404142,
+      "recent_sell_rate_72h": 0.436638,
+      "median_price_jpy": 19000,
+      "q25_price_jpy": 11999,
+      "q75_price_jpy": 31000,
+      "iqr_price_jpy": 19001,
+      "median_clearing_ratio": 1.0
+    },
+    "issey miyake": {
+      "count": 11000,
+      "sold_72h": 6434,
+      "sell_rate_72h": 0.584909,
+      "recent_sell_rate_72h": 0.644577,
+      "median_price_jpy": 25000,
+      "q25_price_jpy": 18000,
+      "q75_price_jpy": 38000,
+      "iqr_price_jpy": 20000,
+      "median_clearing_ratio": 1.0
+    },
+    "junya watanabe": {
+      "count": 3826,
+      "sold_72h": 1807,
+      "sell_rate_72h": 0.472295,
+      "recent_sell_rate_72h": 0.496558,
+      "median_price_jpy": 25500,
+      "q25_price_jpy": 15000,
+      "q75_price_jpy": 55100,
+      "iqr_price_jpy": 40100,
+      "median_clearing_ratio": 1.0
+    },
+    "kapital": {
+      "count": 4635,
+      "sold_72h": 2413,
+      "sell_rate_72h": 0.520604,
+      "recent_sell_rate_72h": 0.593529,
+      "median_price_jpy": 15000,
+      "q25_price_jpy": 8000,
+      "q75_price_jpy": 28000,
+      "iqr_price_jpy": 20000,
+      "median_clearing_ratio": 1.0
+    },
+    "lgb": {
+      "count": 2446,
+      "sold_72h": 1414,
+      "sell_rate_72h": 0.578087,
+      "recent_sell_rate_72h": 0.611482,
+      "median_price_jpy": 25000,
+      "q25_price_jpy": 15000,
+      "q75_price_jpy": 44000,
+      "iqr_price_jpy": 29000,
+      "median_clearing_ratio": 1.0
+    },
+    "mastermind": {
+      "count": 904,
+      "sold_72h": 340,
+      "sell_rate_72h": 0.376106,
+      "recent_sell_rate_72h": 0.573924,
+      "median_price_jpy": 19000,
+      "q25_price_jpy": 10000,
+      "q75_price_jpy": 39800,
+      "iqr_price_jpy": 29800,
+      "median_clearing_ratio": 1.0
+    },
+    "miu miu": {
+      "count": 2603,
+      "sold_72h": 1639,
+      "sell_rate_72h": 0.629658,
+      "recent_sell_rate_72h": 0.712382,
+      "median_price_jpy": 32780,
+      "q25_price_jpy": 15000,
+      "q75_price_jpy": 71000,
+      "iqr_price_jpy": 56000,
+      "median_clearing_ratio": 1.0
+    },
+    "number nine": {
+      "count": 6155,
+      "sold_72h": 3432,
+      "sell_rate_72h": 0.557595,
+      "recent_sell_rate_72h": 0.627019,
+      "median_price_jpy": 15000,
+      "q25_price_jpy": 7350,
+      "q75_price_jpy": 30000,
+      "iqr_price_jpy": 22650,
+      "median_clearing_ratio": 1.0
+    },
+    "tornado mart": {
+      "count": 6842,
+      "sold_72h": 3286,
+      "sell_rate_72h": 0.480269,
+      "recent_sell_rate_72h": 0.539336,
+      "median_price_jpy": 8000,
+      "q25_price_jpy": 5000,
+      "q75_price_jpy": 14000,
+      "iqr_price_jpy": 9000,
+      "median_clearing_ratio": 1.0
+    },
+    "undercover": {
+      "count": 12499,
+      "sold_72h": 8016,
+      "sell_rate_72h": 0.641331,
+      "recent_sell_rate_72h": 0.736137,
+      "median_price_jpy": 8000,
+      "q25_price_jpy": 3400,
+      "q75_price_jpy": 19600,
+      "iqr_price_jpy": 16200,
+      "median_clearing_ratio": 1.0
+    },
+    "yohji yamamoto": {
+      "count": 7643,
+      "sold_72h": 4646,
+      "sell_rate_72h": 0.607876,
+      "recent_sell_rate_72h": 0.683423,
+      "median_price_jpy": 21980,
+      "q25_price_jpy": 11000,
+      "q75_price_jpy": 44800,
+      "iqr_price_jpy": 33800,
+      "median_clearing_ratio": 1.0
+    }
+  },
+  "conditions": {
+    "fair": {
+      "count": 7714,
+      "sold_72h": 4239,
+      "sell_rate_72h": 0.54952,
+      "logit_adjustment": 0.003213
+    },
+    "good": {
+      "count": 40121,
+      "sold_72h": 21320,
+      "sell_rate_72h": 0.531393,
+      "logit_adjustment": -0.069731
+    },
+    "like_new": {
+      "count": 10802,
+      "sold_72h": 5934,
+      "sell_rate_72h": 0.549343,
+      "logit_adjustment": 0.0025
+    },
+    "new": {
+      "count": 8539,
+      "sold_72h": 5359,
+      "sell_rate_72h": 0.627591,
+      "logit_adjustment": 0.325401
+    },
+    "poor": {
+      "count": 175,
+      "sold_72h": 105,
+      "sell_rate_72h": 0.6,
+      "logit_adjustment": 0.183318
+    }
+  },
+  "price_tiers": {
+    "under_5k": {
+      "min_jpy": 0,
+      "max_jpy": 5000,
+      "count": 8747,
+      "sold_72h": 5887,
+      "sell_rate_72h": 0.673031,
+      "logit_adjustment": 0.524806
+    },
+    "5k_10k": {
+      "min_jpy": 5000,
+      "max_jpy": 10000,
+      "count": 11583,
+      "sold_72h": 6447,
+      "sell_rate_72h": 0.556592,
+      "logit_adjustment": 0.031762
+    },
+    "10k_20k": {
+      "min_jpy": 10000,
+      "max_jpy": 20000,
+      "count": 17354,
+      "sold_72h": 9117,
+      "sell_rate_72h": 0.525354,
+      "logit_adjustment": -0.09387
+    },
+    "20k_40k": {
+      "min_jpy": 20000,
+      "max_jpy": 40000,
+      "count": 17111,
+      "sold_72h": 8828,
+      "sell_rate_72h": 0.515925,
+      "logit_adjustment": -0.131595
+    },
+    "40k_100k": {
+      "min_jpy": 40000,
+      "max_jpy": 100000,
+      "count": 9926,
+      "sold_72h": 5281,
+      "sell_rate_72h": 0.532037,
+      "logit_adjustment": -0.067017
+    },
+    "over_100k": {
+      "min_jpy": 100000,
+      "max_jpy": null,
+      "count": 2630,
+      "sold_72h": 1397,
+      "sell_rate_72h": 0.531179,
+      "logit_adjustment": -0.06997
+    }
+  }
+}

@@ -1,12 +1,15 @@
-"""Mekke Resale Intelligence Miner (FastAPI HTTP server + 4 behavior modes)."""
+"""Mekke Resale Intelligence Miner (FastAPI HTTP server + behavior modes)."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from enum import Enum
+import hashlib
 import ipaddress
+import json
 import math
 from pathlib import Path
 import secrets
@@ -14,7 +17,7 @@ import sqlite3
 import statistics
 import threading
 import time
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Mapping, Optional, Sequence
 
 import bittensor as bt
 from fastapi import FastAPI, HTTPException, Request
@@ -64,8 +67,10 @@ class MinerMode(str, Enum):
     """Supported miner behavior modes for localnet & adversary proofs."""
 
     HONEST = "honest"
+    TABULAR = "tabular"
     BASELINE = "baseline"
     COPYCAT = "copycat"
+    JITTER_COPYCAT = "jitter_copycat"
     LIAR = "liar"
     # Backward-compatible V1 aliases
     WEAK = "weak"
@@ -92,7 +97,8 @@ def _parse_miner_mode(value: str) -> MinerMode:
         return MinerMode(cleaned)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(
-            f"Invalid miner mode '{value}'; expected honest, baseline, copycat, liar, weak, or random."
+            f"Invalid miner mode '{value}'; expected honest, tabular, baseline, "
+            "copycat, jitter_copycat, liar, weak, or random."
         ) from exc
 
 
@@ -117,12 +123,358 @@ def _sigmoid(x: float) -> float:
     return z / (1.0 + z)
 
 
+PRICE_TIERS: tuple[tuple[str, int, Optional[int]], ...] = (
+    ("under_5k", 0, 5000),
+    ("5k_10k", 5000, 10000),
+    ("10k_20k", 10000, 20000),
+    ("20k_40k", 20000, 40000),
+    ("40k_100k", 40000, 100000),
+    ("over_100k", 100000, None),
+)
+
+_DEFAULT_CALIBRATION_PATH = Path("data/miner_nlp_calibration.json")
+_DEFAULT_PRIORS_PATH = Path("data/public_feature_priors.json")
+_DEFAULT_DB_PATH = Path("data/cohorts.db")
+
+
+def _price_tier_key(price_jpy: Optional[int]) -> str:
+    """Bucket a JPY price into a canonical discrete price tier."""
+    if price_jpy is None or price_jpy <= 0:
+        return "10k_20k"
+    for name, lo, hi in PRICE_TIERS:
+        if price_jpy >= lo and (hi is None or price_jpy < hi):
+            return name
+    return "over_100k"
+
+
+def _brand_candidates(brand: str) -> list[str]:
+    """Return ordered canonical brand lookup candidates."""
+    candidates: list[str] = []
+    for cand in (normalize_brand_text(brand), resolve_brand_key(brand)):
+        if cand and cand not in candidates:
+            candidates.append(cand)
+    return candidates
+
+
+def _lookup_brand_entry(mapping: Mapping[str, Any], brand: str) -> Any:
+    for cand in _brand_candidates(brand):
+        if cand in mapping:
+            return mapping[cand]
+    return None
+
+
+def _quantiles_jpy(sorted_prices: list[int]) -> tuple[int, int, int]:
+    """Return (q25, median, q75) from a non-empty sorted list of integer JPY prices."""
+    n = len(sorted_prices)
+    q25 = int(sorted_prices[n // 4])
+    med = int(sorted_prices[n // 2])
+    q75 = int(sorted_prices[(3 * n) // 4])
+    return q25, med, q75
+
+
+def _read_rec_field(record: Any, name: str, default: Any = None) -> Any:
+    if isinstance(record, Mapping):
+        return record.get(name, default)
+    return getattr(record, name, default)
+
+
+def _load_chronological_train_rows_sqlite(resolved: Path) -> list[dict[str, Any]]:
+    """Read strictly the first 80% chronological rows from SQLite in read-only mode."""
+    uri = f"file:{resolved.as_posix()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return []
+    try:
+        total_row = conn.execute("SELECT COUNT(*) FROM historical_lifecycle").fetchone()
+        total_n = int(total_row[0]) if total_row is not None else 0
+        if total_n < MIN_CHRONOLOGICAL_SPLIT_RECORDS:
+            return []
+        split_idx = max(1, min(total_n - 1, int(total_n * CHRONOLOGICAL_TRAIN_FRACTION)))
+        rows = conn.execute(
+            """
+            SELECT brand, category, title, condition, size,
+                   listed_price_jpy, sold_within_72h, clearing_price_jpy,
+                   first_seen_at, data_origin
+            FROM historical_lifecycle
+            ORDER BY COALESCE(first_seen_at, '') ASC, source_item_id ASC
+            LIMIT ?
+            """,
+            (split_idx,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+class PublicFeaturePriors(BaseModel):
+    """Anonymized numeric-only aggregate priors fitted strictly on the 80% train split."""
+
+    schema_version: str = "public_feature_priors_v1"
+    source: str = "default"
+    generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    train_records: int = Field(default=0, ge=0)
+    global_stats: dict[str, Any] = Field(default_factory=dict)
+    brands: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    conditions: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    price_tiers: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+    @classmethod
+    def fit_from_records(
+        cls,
+        records: Sequence[Mapping[str, Any]],
+        source: str = "empirical",
+    ) -> "PublicFeaturePriors":
+        """Fit anonymized numeric aggregates from chronological train-split records."""
+        valid: list[dict[str, Any]] = []
+        for rec in records:
+            norm_brand = normalize_brand_text(str(_read_rec_field(rec, "brand", "") or ""))
+            listed = int(_read_rec_field(rec, "listed_price_jpy", 0) or 0)
+            if not norm_brand or listed <= 0:
+                continue
+            clearing = int(_read_rec_field(rec, "clearing_price_jpy", listed) or listed)
+            sold = 1 if int(_read_rec_field(rec, "sold_within_72h", 0) or 0) == 1 else 0
+            cond = str(_read_rec_field(rec, "condition", "unknown") or "unknown").strip().lower()
+            valid.append(
+                {
+                    "brand": norm_brand,
+                    "listed": listed,
+                    "clearing": max(1, clearing),
+                    "sold": sold,
+                    "condition": cond,
+                    "tier": _price_tier_key(listed),
+                }
+            )
+
+        if not valid:
+            return default_feature_priors()
+
+        n = len(valid)
+        recent_cut = max(0, min(n - 1, int(n * 0.75)))
+        recent_rows = valid[recent_cut:]
+
+        global_sr = sum(r["sold"] for r in valid) / n
+        recent_global_sr = sum(r["sold"] for r in recent_rows) / max(1, len(recent_rows))
+        global_logit = _logit(global_sr)
+
+        all_prices = sorted(r["listed"] for r in valid)
+        g_q25, g_med, g_q75 = _quantiles_jpy(all_prices)
+        g_ratios = [
+            min(1.20, max(0.30, r["clearing"] / r["listed"]))
+            for r in valid
+            if r["sold"] == 1 and r["listed"] > 0
+        ]
+        g_ratio = round(float(statistics.median(g_ratios)), 6) if g_ratios else 0.96
+
+        by_brand: dict[str, list[dict[str, Any]]] = {}
+        by_brand_recent: dict[str, list[int]] = {}
+        by_cond: dict[str, list[int]] = {}
+        by_tier: dict[str, list[int]] = {}
+
+        for idx, r in enumerate(valid):
+            by_brand.setdefault(r["brand"], []).append(r)
+            if idx >= recent_cut:
+                by_brand_recent.setdefault(r["brand"], []).append(r["sold"])
+            by_cond.setdefault(r["condition"], []).append(r["sold"])
+            by_tier.setdefault(r["tier"], []).append(r["sold"])
+
+        brands_out: dict[str, dict[str, Any]] = {}
+        for b_key in sorted(by_brand):
+            rows = by_brand[b_key]
+            cnt = len(rows)
+            sold_cnt = sum(r["sold"] for r in rows)
+            prices = sorted(r["listed"] for r in rows)
+            q25, med, q75 = _quantiles_jpy(prices)
+            rec_ys = by_brand_recent.get(b_key, [])
+            rec_sr = (sum(rec_ys) + 15.0 * recent_global_sr) / (len(rec_ys) + 15.0)
+            ratios = [
+                min(1.20, max(0.30, r["clearing"] / r["listed"]))
+                for r in rows
+                if r["sold"] == 1 and r["listed"] > 0
+            ]
+            med_ratio = round(float(statistics.median(ratios)), 6) if ratios else g_ratio
+            brands_out[b_key] = {
+                "count": cnt,
+                "sold_72h": sold_cnt,
+                "sell_rate_72h": round(sold_cnt / cnt, 6),
+                "recent_sell_rate_72h": round(rec_sr, 6),
+                "median_price_jpy": med,
+                "q25_price_jpy": q25,
+                "q75_price_jpy": q75,
+                "iqr_price_jpy": max(1, q75 - q25),
+                "median_clearing_ratio": med_ratio,
+            }
+
+        conditions_out: dict[str, dict[str, Any]] = {}
+        for c_key in sorted(by_cond):
+            ys = by_cond[c_key]
+            cnt = len(ys)
+            sold_cnt = sum(ys)
+            smoothed = (sold_cnt + 25.0 * global_sr) / (cnt + 25.0)
+            conditions_out[c_key] = {
+                "count": cnt,
+                "sold_72h": sold_cnt,
+                "sell_rate_72h": round(sold_cnt / cnt, 6),
+                "logit_adjustment": round(_logit(smoothed) - global_logit, 6),
+            }
+
+        price_tiers_out: dict[str, dict[str, Any]] = {}
+        for tier_name, lo, hi in PRICE_TIERS:
+            ys = by_tier.get(tier_name, [])
+            cnt = len(ys)
+            sold_cnt = sum(ys)
+            smoothed = (sold_cnt + 25.0 * global_sr) / (cnt + 25.0)
+            price_tiers_out[tier_name] = {
+                "min_jpy": lo,
+                "max_jpy": hi,
+                "count": cnt,
+                "sold_72h": sold_cnt,
+                "sell_rate_72h": round(sold_cnt / cnt, 6) if cnt else round(global_sr, 6),
+                "logit_adjustment": round(_logit(smoothed) - global_logit, 6) if cnt else 0.0,
+            }
+
+        return cls(
+            source=source,
+            train_records=n,
+            global_stats={
+                "sell_rate_72h": round(global_sr, 6),
+                "recent_sell_rate_72h": round(recent_global_sr, 6),
+                "median_price_jpy": g_med,
+                "q25_price_jpy": g_q25,
+                "q75_price_jpy": g_q75,
+                "iqr_price_jpy": max(1, g_q75 - g_q25),
+                "median_clearing_ratio": g_ratio,
+            },
+            brands=brands_out,
+            conditions=conditions_out,
+            price_tiers=price_tiers_out,
+        )
+
+    @classmethod
+    def from_sqlite(cls, db_path: str | Path) -> Optional["PublicFeaturePriors"]:
+        """Fit anonymized priors strictly from the 80% chronological train split of SQLite."""
+        raw = str(db_path).strip() if db_path is not None else ""
+        if not raw or raw == ":memory:":
+            return None
+        target = Path(raw)
+        if not target.exists() or not target.is_file():
+            return None
+        rows = _load_chronological_train_rows_sqlite(target.resolve())
+        if not rows:
+            return None
+        origins = {str(r.get("data_origin") or "empirical") for r in rows}
+        source = "neon_production" if "neon_production" in origins else next(iter(origins))
+        return cls.fit_from_records(rows, source=source)
+
+    def save_json(self, path: str | Path) -> Path:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(self.model_dump_json(indent=2), encoding="utf-8")
+        return target
+
+    @classmethod
+    def load_json(cls, path: str | Path) -> "PublicFeaturePriors":
+        return cls.model_validate_json(Path(path).read_text(encoding="utf-8"))
+
+    def predict_item_tabular(
+        self,
+        brand: str,
+        condition: ItemCondition | str,
+        listed_price_jpy: Optional[int],
+    ) -> tuple[float, int]:
+        """Predict (sale_prob_72h, predicted_price_jpy) using ONLY anonymized numeric priors."""
+        g_sr = float(self.global_stats.get("sell_rate_72h", 0.50))
+        g_recent = float(self.global_stats.get("recent_sell_rate_72h", g_sr))
+        g_med = int(self.global_stats.get("median_price_jpy", 18000))
+        g_iqr = max(1000, int(self.global_stats.get("iqr_price_jpy", 15000)))
+        g_ratio = float(self.global_stats.get("median_clearing_ratio", 0.96))
+
+        b_entry = _lookup_brand_entry(self.brands, brand)
+        if isinstance(b_entry, Mapping):
+            cnt = int(b_entry.get("count", 0))
+            sold = int(b_entry.get("sold_72h", 0))
+            sr_all = (sold + 10.0 * g_sr) / (cnt + 10.0)
+            sr_rec = float(b_entry.get("recent_sell_rate_72h", sr_all))
+            b_med = int(b_entry.get("median_price_jpy", g_med))
+            b_iqr = max(1000, int(b_entry.get("iqr_price_jpy", g_iqr)))
+            b_ratio = float(b_entry.get("median_clearing_ratio", g_ratio))
+        else:
+            sr_all = g_sr
+            sr_rec = g_recent
+            b_med = g_med
+            b_iqr = g_iqr
+            b_ratio = g_ratio
+
+        cond_key = condition.value if isinstance(condition, ItemCondition) else str(condition or "unknown").strip().lower()
+        c_entry = self.conditions.get(cond_key)
+        c_adj = float(c_entry.get("logit_adjustment", 0.0)) if isinstance(c_entry, Mapping) else 0.0
+
+        eff_price = int(listed_price_jpy) if (listed_price_jpy is not None and listed_price_jpy > 0) else b_med
+        tier_key = _price_tier_key(eff_price)
+        t_entry = self.price_tiers.get(tier_key)
+        t_adj = float(t_entry.get("logit_adjustment", 0.0)) if isinstance(t_entry, Mapping) else 0.0
+
+        z_brand = 0.55 * _logit(sr_all) + 0.45 * _logit(sr_rec)
+        iqr_z = max(-2.0, min(2.0, (eff_price - b_med) / float(b_iqr)))
+        z = z_brand + 0.75 * c_adj + 0.55 * t_adj - 0.06 * iqr_z
+        prob = round(min(0.92, max(0.08, _sigmoid(z))), 6)
+        pred_price = max(500, int(round(eff_price * b_ratio)))
+        return prob, pred_price
+
+
+def default_feature_priors() -> PublicFeaturePriors:
+    """Cold-start numeric feature priors when no fitted artifact is available."""
+    return PublicFeaturePriors(
+        source="default_priors",
+        train_records=0,
+        global_stats={
+            "sell_rate_72h": 0.45,
+            "recent_sell_rate_72h": 0.48,
+            "median_price_jpy": 20000,
+            "q25_price_jpy": 10000,
+            "q75_price_jpy": 32000,
+            "iqr_price_jpy": 22000,
+            "median_clearing_ratio": 0.96,
+        },
+        brands={},
+        conditions={
+            "new": {"count": 100, "sold_72h": 60, "sell_rate_72h": 0.60, "logit_adjustment": 0.35},
+            "like_new": {"count": 100, "sold_72h": 52, "sell_rate_72h": 0.52, "logit_adjustment": 0.15},
+            "good": {"count": 100, "sold_72h": 44, "sell_rate_72h": 0.44, "logit_adjustment": -0.05},
+            "fair": {"count": 100, "sold_72h": 40, "sell_rate_72h": 0.40, "logit_adjustment": -0.15},
+            "poor": {"count": 50, "sold_72h": 15, "sell_rate_72h": 0.30, "logit_adjustment": -0.45},
+        },
+        price_tiers={
+            name: {
+                "min_jpy": lo,
+                "max_jpy": hi,
+                "count": 0,
+                "sold_72h": 0,
+                "sell_rate_72h": 0.45,
+                "logit_adjustment": 0.0,
+            }
+            for name, lo, hi in PRICE_TIERS
+        },
+    )
+
+
+def load_public_feature_priors(priors_path: Optional[str | Path] = None) -> PublicFeaturePriors:
+    """Load PublicFeaturePriors from disk when available, else return cold-start defaults."""
+    target = Path(priors_path) if priors_path is not None else _DEFAULT_PRIORS_PATH
+    if target.exists() and target.is_file():
+        return PublicFeaturePriors.load_json(target)
+    return default_feature_priors()
+
+
 _CALIBRATOR_CACHE_LOCK = threading.Lock()
 _CALIBRATOR_CACHE: dict[tuple[str, int], Optional["HonestTrainCalibrator"]] = {}
 
 
 class HonestTrainCalibrator:
-    """Read-only SQLite empirical calibrator fitted strictly on the first 80% chronological rows."""
+    """ML/NLP calibrator fitted strictly on the first 80% chronological train split."""
 
     def __init__(
         self,
@@ -131,25 +483,454 @@ class HonestTrainCalibrator:
         brand_drift_logit: dict[str, float],
         cond_logit: dict[str, float],
         train_count: int,
+        *,
+        weighted_global_sr: Optional[float] = None,
+        brand_recent_sr: Optional[dict[str, float]] = None,
+        brand_median_price_jpy: Optional[dict[str, int]] = None,
+        brand_iqr_price_jpy: Optional[dict[str, int]] = None,
+        price_tier_logit: Optional[dict[str, float]] = None,
+        brand_cond_tier_sr: Optional[dict[str, float]] = None,
+        brand_cond_sr: Optional[dict[str, float]] = None,
+        brand_tier_sr: Optional[dict[str, float]] = None,
+        size_logit: Optional[dict[str, float]] = None,
+        brand_size_logit: Optional[dict[str, float]] = None,
+        category_logit: Optional[dict[str, float]] = None,
+        nlp_token_log_odds: Optional[dict[str, float]] = None,
+        counterfactual_p50: Optional[dict[str, Any]] = None,
+        source: str = "empirical",
     ) -> None:
-        self.train_global_sr = train_global_sr
-        self.recent_global_sr = recent_global_sr
-        self.global_drift_logit = _logit(recent_global_sr) - _logit(train_global_sr)
-        self.brand_drift_logit = brand_drift_logit
-        self.cond_logit = cond_logit
-        self.train_count = train_count
+        self.train_global_sr = float(train_global_sr)
+        self.recent_global_sr = float(recent_global_sr)
+        self.weighted_global_sr = float(
+            weighted_global_sr if weighted_global_sr is not None else recent_global_sr
+        )
+        self.global_drift_logit = _logit(self.recent_global_sr) - _logit(self.train_global_sr)
+        self.brand_drift_logit = dict(brand_drift_logit)
+        self.brand_recent_sr = dict(brand_recent_sr or {})
+        self.brand_median_price_jpy = dict(brand_median_price_jpy or {})
+        self.brand_iqr_price_jpy = dict(brand_iqr_price_jpy or {})
+        self.cond_logit = dict(cond_logit)
+        self.price_tier_logit = dict(price_tier_logit or {})
+        self.brand_cond_tier_sr = dict(brand_cond_tier_sr or {})
+        self.brand_cond_sr = dict(brand_cond_sr or {})
+        self.brand_tier_sr = dict(brand_tier_sr or {})
+        self.size_logit = dict(size_logit or {})
+        self.brand_size_logit = dict(brand_size_logit or {})
+        self.category_logit = dict(category_logit or {})
+        self.nlp_token_log_odds = dict(nlp_token_log_odds or {})
+        self.counterfactual_p50 = dict(counterfactual_p50 or {})
+        self.train_count = int(train_count)
+        self.source = source
 
     def get_brand_drift_logit(self, brand: str) -> float:
         """Return Laplace-shrunk trailing velocity shift in log-odds for brand."""
-        for candidate in (normalize_brand_text(brand), resolve_brand_key(brand)):
-            if candidate and candidate in self.brand_drift_logit:
-                return self.brand_drift_logit[candidate]
-        return self.global_drift_logit
+        val = _lookup_brand_entry(self.brand_drift_logit, brand)
+        return float(val) if val is not None else self.global_drift_logit
 
     def get_condition_logit(self, condition: str) -> float:
-        """Return Laplace-shrunk condition log-odds residual relative to train global rate."""
+        """Return Laplace-shrunk condition log-odds residual relative to global rate."""
         key = str(condition or "unknown").strip().lower()
-        return self.cond_logit.get(key, 0.0)
+        return float(self.cond_logit.get(key, 0.0))
+
+    def get_brand_recent_sr(self, brand: str) -> float:
+        val = _lookup_brand_entry(self.brand_recent_sr, brand)
+        return float(val) if val is not None else self.weighted_global_sr
+
+    def get_brand_median_price(self, brand: str, fallback: int = 18000) -> int:
+        val = _lookup_brand_entry(self.brand_median_price_jpy, brand)
+        return int(val) if val is not None and int(val) > 0 else fallback
+
+    def get_price_tier_logit(self, price_jpy: Optional[int]) -> float:
+        return float(self.price_tier_logit.get(_price_tier_key(price_jpy), 0.0))
+
+    def get_size_logit(self, brand: str, size: Optional[str]) -> float:
+        s_key = str(size or "none").strip().lower() or "none"
+        pooled = float(self.size_logit.get(s_key, 0.0))
+        for b_cand in _brand_candidates(brand):
+            bs_key = f"{b_cand}::{s_key}"
+            if bs_key in self.brand_size_logit:
+                return 0.35 * float(self.brand_size_logit[bs_key]) + 0.65 * pooled
+        return pooled
+
+    def get_category_logit(self, category: Optional[str], title: Optional[str] = None) -> float:
+        norm_cat = _normalize_category(category, title)
+        return float(self.category_logit.get(norm_cat, 0.0))
+
+    def get_nlp_token_logit(self, brand: str, title: Optional[str]) -> float:
+        if not title or not self.nlp_token_log_odds:
+            return 0.0
+        norm_brand = normalize_brand_text(brand)
+        if title.strip().lower() == f"{norm_brand} other":
+            return 0.0
+        tokens = _extract_feature_tokens(title, resolve_brand_key(brand))
+        if not tokens:
+            return 0.0
+        matched = [float(self.nlp_token_log_odds[t]) for t in tokens if t in self.nlp_token_log_odds]
+        if not matched:
+            return 0.0
+        # Average + mild sqrt count scaling bounded to [-1.0, 1.0]
+        raw = sum(matched) / math.sqrt(len(matched))
+        return max(-1.0, min(1.0, raw))
+
+    def get_hierarchical_bct_sr(
+        self,
+        brand: str,
+        condition: str,
+        price_jpy: Optional[int],
+    ) -> Optional[float]:
+        cond_key = str(condition or "unknown").strip().lower()
+        tier_key = _price_tier_key(price_jpy)
+        for b_cand in _brand_candidates(brand):
+            key3 = f"{b_cand}::{cond_key}::{tier_key}"
+            if key3 in self.brand_cond_tier_sr:
+                return float(self.brand_cond_tier_sr[key3])
+            key_bc = f"{b_cand}::{cond_key}"
+            key_bt = f"{b_cand}::{tier_key}"
+            if key_bc in self.brand_cond_sr and key_bt in self.brand_tier_sr:
+                return 0.5 * float(self.brand_cond_sr[key_bc]) + 0.5 * float(self.brand_tier_sr[key_bt])
+            if key_bc in self.brand_cond_sr:
+                return float(self.brand_cond_sr[key_bc])
+            if key_bt in self.brand_tier_sr:
+                return float(self.brand_tier_sr[key_bt])
+        return None
+
+    def get_clearing_ratio(self, brand: str) -> float:
+        ratios = self.counterfactual_p50.get("brand_clearing_ratio")
+        if isinstance(ratios, Mapping):
+            val = _lookup_brand_entry(ratios, brand)
+            if val is not None:
+                return float(val)
+        return float(self.counterfactual_p50.get("global_clearing_ratio", 0.96))
+
+    def get_price_elasticity(self, brand: str) -> float:
+        per_brand = self.counterfactual_p50.get("brand_price_elasticity")
+        if isinstance(per_brand, Mapping):
+            val = _lookup_brand_entry(per_brand, brand)
+            if val is not None:
+                return float(val)
+        return float(self.counterfactual_p50.get("global_elasticity", -0.25))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": "miner_nlp_calibration_v1",
+            "source": self.source,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "train_count": self.train_count,
+            "train_global_sr": round(self.train_global_sr, 6),
+            "recent_global_sr": round(self.recent_global_sr, 6),
+            "weighted_global_sr": round(self.weighted_global_sr, 6),
+            "brand_drift_logit": {k: round(v, 6) for k, v in sorted(self.brand_drift_logit.items())},
+            "brand_recent_sr": {k: round(v, 6) for k, v in sorted(self.brand_recent_sr.items())},
+            "brand_median_price_jpy": dict(sorted(self.brand_median_price_jpy.items())),
+            "brand_iqr_price_jpy": dict(sorted(self.brand_iqr_price_jpy.items())),
+            "cond_logit": {k: round(v, 6) for k, v in sorted(self.cond_logit.items())},
+            "price_tier_logit": {k: round(v, 6) for k, v in sorted(self.price_tier_logit.items())},
+            "brand_cond_tier_sr": {k: round(v, 6) for k, v in sorted(self.brand_cond_tier_sr.items())},
+            "brand_cond_sr": {k: round(v, 6) for k, v in sorted(self.brand_cond_sr.items())},
+            "brand_tier_sr": {k: round(v, 6) for k, v in sorted(self.brand_tier_sr.items())},
+            "size_logit": {k: round(v, 6) for k, v in sorted(self.size_logit.items())},
+            "brand_size_logit": {k: round(v, 6) for k, v in sorted(self.brand_size_logit.items())},
+            "category_logit": {k: round(v, 6) for k, v in sorted(self.category_logit.items())},
+            "nlp_token_log_odds": {k: round(v, 6) for k, v in sorted(self.nlp_token_log_odds.items())},
+            "counterfactual_p50": self.counterfactual_p50,
+        }
+
+    def save_json(self, path: str | Path) -> Path:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+        return target
+
+    @classmethod
+    def from_json(cls, path: str | Path) -> Optional["HonestTrainCalibrator"]:
+        target = Path(path)
+        if not target.exists() or not target.is_file():
+            return None
+        resolved = target.resolve()
+        stat = resolved.stat()
+        cache_key = (f"json:{resolved}", stat.st_mtime_ns)
+        with _CALIBRATOR_CACHE_LOCK:
+            if cache_key in _CALIBRATOR_CACHE:
+                return _CALIBRATOR_CACHE[cache_key]
+        try:
+            payload = json.loads(resolved.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        cal = cls(
+            train_global_sr=float(payload.get("train_global_sr", 0.5)),
+            recent_global_sr=float(payload.get("recent_global_sr", 0.5)),
+            brand_drift_logit=payload.get("brand_drift_logit", {}),
+            cond_logit=payload.get("cond_logit", {}),
+            train_count=int(payload.get("train_count", 0)),
+            weighted_global_sr=payload.get("weighted_global_sr"),
+            brand_recent_sr=payload.get("brand_recent_sr"),
+            brand_median_price_jpy=payload.get("brand_median_price_jpy"),
+            brand_iqr_price_jpy=payload.get("brand_iqr_price_jpy"),
+            price_tier_logit=payload.get("price_tier_logit"),
+            brand_cond_tier_sr=payload.get("brand_cond_tier_sr"),
+            brand_cond_sr=payload.get("brand_cond_sr"),
+            brand_tier_sr=payload.get("brand_tier_sr"),
+            size_logit=payload.get("size_logit"),
+            brand_size_logit=payload.get("brand_size_logit"),
+            category_logit=payload.get("category_logit"),
+            nlp_token_log_odds=payload.get("nlp_token_log_odds"),
+            counterfactual_p50=payload.get("counterfactual_p50"),
+            source=str(payload.get("source", "empirical")),
+        )
+        with _CALIBRATOR_CACHE_LOCK:
+            _CALIBRATOR_CACHE[cache_key] = cal
+        return cal
+
+    @classmethod
+    def from_records(
+        cls,
+        records: Sequence[Mapping[str, Any]],
+        source: str = "empirical",
+    ) -> Optional["HonestTrainCalibrator"]:
+        """Fit full NLP + tabular + temporal-drift + P50 calibrator strictly from train records."""
+        rows: list[dict[str, Any]] = []
+        for rec in records:
+            raw_brand = str(_read_rec_field(rec, "brand", "") or "").strip()
+            norm_brand = normalize_brand_text(raw_brand)
+            listed = int(_read_rec_field(rec, "listed_price_jpy", 0) or 0)
+            if not norm_brand or listed <= 0:
+                continue
+            clearing = int(_read_rec_field(rec, "clearing_price_jpy", listed) or listed)
+            sold = 1 if int(_read_rec_field(rec, "sold_within_72h", 0) or 0) == 1 else 0
+            cond = str(_read_rec_field(rec, "condition", "unknown") or "unknown").strip().lower()
+            size = str(_read_rec_field(rec, "size", None) or "none").strip().lower() or "none"
+            raw_cat = _read_rec_field(rec, "category", None)
+            title = str(_read_rec_field(rec, "title", "") or _read_rec_field(rec, "title_en", "") or "").strip()
+            norm_cat = _normalize_category(str(raw_cat) if raw_cat else None, title or None)
+            rows.append(
+                {
+                    "brand": norm_brand,
+                    "brand_key": resolve_brand_key(raw_brand),
+                    "listed": listed,
+                    "clearing": max(1, clearing),
+                    "sold": sold,
+                    "cond": cond,
+                    "tier": _price_tier_key(listed),
+                    "size": size,
+                    "cat": norm_cat,
+                    "title": title,
+                }
+            )
+
+        n = len(rows)
+        if n == 0:
+            return None
+
+        recent_offset = max(0, min(n - 1, int(n * 0.75)))
+        recent_rows = rows[recent_offset:]
+        train_global_sr = sum(r["sold"] for r in rows) / n
+        recent_global_sr = sum(r["sold"] for r in recent_rows) / max(1, len(recent_rows))
+
+        # Exponential recency weights across chronological train rows: ~0.05 oldest -> 1.0 newest.
+        weights = [math.exp(3.0 * (idx / max(1, n - 1) - 1.0)) for idx in range(n)]
+        total_w = sum(weights)
+        weighted_global_sr = sum(w * r["sold"] for w, r in zip(weights, rows)) / max(1e-9, total_w)
+        wg_logit = _logit(weighted_global_sr)
+
+        brand_all: dict[str, list[int]] = {}
+        brand_recent: dict[str, list[int]] = {}
+        brand_w: dict[str, list[float]] = {}
+        brand_prices: dict[str, list[int]] = {}
+        brand_ratios: dict[str, list[float]] = {}
+        all_ratios: list[float] = []
+
+        cond_w: dict[str, list[float]] = {}
+        tier_w: dict[str, list[float]] = {}
+        size_w: dict[str, list[float]] = {}
+        cat_w: dict[str, list[float]] = {}
+        bct_w: dict[str, list[float]] = {}
+        bc_w: dict[str, list[float]] = {}
+        bt_w: dict[str, list[float]] = {}
+        bs_w: dict[str, list[float]] = {}
+        tok_w: dict[str, list[float]] = {}
+
+        for idx, (w, r) in enumerate(zip(weights, rows)):
+            b = r["brand"]
+            c = r["cond"]
+            t = r["tier"]
+            s = r["size"]
+            cat = r["cat"]
+            y = float(r["sold"])
+
+            ba = brand_all.setdefault(b, [0, 0])
+            ba[0] += 1
+            ba[1] += r["sold"]
+            if idx >= recent_offset:
+                br = brand_recent.setdefault(b, [0, 0])
+                br[0] += 1
+                br[1] += r["sold"]
+
+            bw = brand_w.setdefault(b, [0.0, 0.0])
+            bw[0] += w
+            bw[1] += w * y
+            brand_prices.setdefault(b, []).append(r["listed"])
+            if r["sold"] == 1:
+                ratio = min(1.20, max(0.30, r["clearing"] / r["listed"]))
+                brand_ratios.setdefault(b, []).append(ratio)
+                all_ratios.append(ratio)
+
+            for bucket, key in (
+                (cond_w, c),
+                (tier_w, t),
+                (size_w, s),
+                (cat_w, cat),
+                (bct_w, f"{b}::{c}::{t}"),
+                (bc_w, f"{b}::{c}"),
+                (bt_w, f"{b}::{t}"),
+                (bs_w, f"{b}::{s}"),
+            ):
+                acc = bucket.setdefault(key, [0.0, 0.0])
+                acc[0] += w
+                acc[1] += w * y
+
+            if r["title"] and r["title"].lower() != f"{b} other":
+                for tok in _extract_feature_tokens(r["title"], r["brand_key"]):
+                    t_acc = tok_w.setdefault(tok, [0.0, 0.0])
+                    t_acc[0] += w
+                    t_acc[1] += w * y
+
+        m_brand = 20.0
+        brand_drift_logit: dict[str, float] = {}
+        brand_recent_sr: dict[str, float] = {}
+        brand_median_price_jpy: dict[str, int] = {}
+        brand_iqr_price_jpy: dict[str, int] = {}
+        for b, (t_cnt, t_sold) in brand_all.items():
+            r_cnt, r_sold = brand_recent.get(b, [0, 0])
+            p_all = (t_sold + m_brand * train_global_sr) / (t_cnt + m_brand)
+            p_rec = (r_sold + m_brand * recent_global_sr) / (r_cnt + m_brand)
+            brand_drift_logit[b] = _logit(p_rec) - _logit(p_all)
+
+            bw_tot, bw_sld = brand_w[b]
+            brand_recent_sr[b] = (bw_sld + 12.0 * weighted_global_sr) / (bw_tot + 12.0)
+
+            ps = sorted(brand_prices[b])
+            q25, med, q75 = _quantiles_jpy(ps)
+            brand_median_price_jpy[b] = med
+            brand_iqr_price_jpy[b] = max(1000, q75 - q25)
+
+        cond_logit = {
+            c: _logit((sld + 20.0 * weighted_global_sr) / (tot + 20.0)) - wg_logit
+            for c, (tot, sld) in cond_w.items()
+        }
+        price_tier_logit = {
+            t: _logit((sld + 20.0 * weighted_global_sr) / (tot + 20.0)) - wg_logit
+            for t, (tot, sld) in tier_w.items()
+        }
+        size_logit = {
+            s: _logit((sld + 25.0 * weighted_global_sr) / (tot + 25.0)) - wg_logit
+            for s, (tot, sld) in size_w.items()
+        }
+        category_logit = {
+            cat: _logit((sld + 25.0 * weighted_global_sr) / (tot + 25.0)) - wg_logit
+            for cat, (tot, sld) in cat_w.items()
+        }
+
+        brand_cond_sr: dict[str, float] = {}
+        for key, (tot, sld) in bc_w.items():
+            b = key.split("::", 1)[0]
+            pb = brand_recent_sr.get(b, weighted_global_sr)
+            brand_cond_sr[key] = (sld + 10.0 * pb) / (tot + 10.0)
+
+        brand_tier_sr: dict[str, float] = {}
+        for key, (tot, sld) in bt_w.items():
+            b = key.split("::", 1)[0]
+            pb = brand_recent_sr.get(b, weighted_global_sr)
+            brand_tier_sr[key] = (sld + 12.0 * pb) / (tot + 12.0)
+
+        brand_cond_tier_sr: dict[str, float] = {}
+        for key, (tot, sld) in bct_w.items():
+            b, c, t = key.split("::", 2)
+            p_bc = brand_cond_sr.get(f"{b}::{c}", brand_recent_sr.get(b, weighted_global_sr))
+            p_bt = brand_tier_sr.get(f"{b}::{t}", brand_recent_sr.get(b, weighted_global_sr))
+            prior = 0.5 * p_bc + 0.5 * p_bt
+            brand_cond_tier_sr[key] = (sld + 16.0 * prior) / (tot + 16.0)
+
+        brand_size_logit: dict[str, float] = {}
+        for key, (tot, sld) in bs_w.items():
+            _, s = key.split("::", 1)
+            p_sz = _sigmoid(wg_logit + size_logit.get(s, 0.0))
+            p_bs = (sld + 20.0 * p_sz) / (tot + 20.0)
+            brand_size_logit[key] = _logit(p_bs) - wg_logit
+
+        nlp_token_log_odds: dict[str, float] = {}
+        for tok, (tot, sld) in tok_w.items():
+            if tot < 3.5:
+                continue
+            p_tok = (sld + 10.0 * weighted_global_sr) / (tot + 10.0)
+            adj = max(-1.0, min(1.0, _logit(p_tok) - wg_logit))
+            if abs(adj) >= 0.02:
+                nlp_token_log_odds[tok] = adj
+
+        # Counterfactual P50 price elasticity (log-odds slope vs log(listed_price / brand_median)).
+        g_cov = 0.0
+        g_var = 0.0
+        b_cov: dict[str, float] = {}
+        b_var: dict[str, float] = {}
+        for w, r in zip(weights, rows):
+            b = r["brand"]
+            med = brand_median_price_jpy.get(b, r["listed"])
+            lr = max(-1.5, min(1.5, math.log(r["listed"] / max(1, med))))
+            resid_y = r["sold"] - brand_recent_sr.get(b, weighted_global_sr)
+            g_cov += w * lr * resid_y
+            g_var += w * lr * lr
+            b_cov[b] = b_cov.get(b, 0.0) + w * lr * resid_y
+            b_var[b] = b_var.get(b, 0.0) + w * lr * lr
+
+        raw_g_elast = (4.0 * g_cov / g_var) if g_var > 1e-6 else -0.20
+        global_elasticity = round(max(-0.80, min(-0.05, raw_g_elast)), 6)
+        brand_elasticity: dict[str, float] = {}
+        brand_p50_price_jpy: dict[str, int] = {}
+        global_clearing_ratio = (
+            round(float(statistics.median(all_ratios)), 6) if all_ratios else 0.96
+        )
+        brand_clearing_ratio: dict[str, float] = {}
+        for b, med in brand_median_price_jpy.items():
+            bv = b_var.get(b, 0.0)
+            bc_val = b_cov.get(b, 0.0)
+            slope = (4.0 * bc_val + 25.0 * global_elasticity) / (bv + 25.0)
+            slope = max(-0.90, min(-0.05, slope))
+            brand_elasticity[b] = round(slope, 6)
+            p_b = brand_recent_sr.get(b, weighted_global_sr)
+            # Implied price where logit(P_sell) = 0 (50% 72h sell-through).
+            delta_lr = max(-0.7, min(0.7, -_logit(p_b) / min(-0.15, slope)))
+            brand_p50_price_jpy[b] = max(500, int(round(med * math.exp(delta_lr))))
+            ratios = brand_ratios.get(b, [])
+            brand_clearing_ratio[b] = (
+                round(float(statistics.median(ratios)), 6) if ratios else global_clearing_ratio
+            )
+
+        return cls(
+            train_global_sr=train_global_sr,
+            recent_global_sr=recent_global_sr,
+            brand_drift_logit=brand_drift_logit,
+            cond_logit=cond_logit,
+            train_count=n,
+            weighted_global_sr=weighted_global_sr,
+            brand_recent_sr=brand_recent_sr,
+            brand_median_price_jpy=brand_median_price_jpy,
+            brand_iqr_price_jpy=brand_iqr_price_jpy,
+            price_tier_logit=price_tier_logit,
+            brand_cond_tier_sr=brand_cond_tier_sr,
+            brand_cond_sr=brand_cond_sr,
+            brand_tier_sr=brand_tier_sr,
+            size_logit=size_logit,
+            brand_size_logit=brand_size_logit,
+            category_logit=category_logit,
+            nlp_token_log_odds=nlp_token_log_odds,
+            counterfactual_p50={
+                "global_elasticity": global_elasticity,
+                "brand_elasticity": brand_elasticity,
+                "brand_p50_price_jpy": brand_p50_price_jpy,
+                "global_clearing_ratio": global_clearing_ratio,
+                "brand_clearing_ratio": brand_clearing_ratio,
+            },
+            source=source,
+        )
 
     @classmethod
     def from_sqlite(cls, db_path: str | Path) -> Optional["HonestTrainCalibrator"]:
@@ -168,161 +949,13 @@ class HonestTrainCalibrator:
             if cache_key in _CALIBRATOR_CACHE:
                 return _CALIBRATOR_CACHE[cache_key]
 
-        calibrator = cls._fit_from_resolved_sqlite(resolved)
+        rows = _load_chronological_train_rows_sqlite(resolved)
+        origins = {str(r.get("data_origin") or "empirical") for r in rows}
+        source = "neon_production" if "neon_production" in origins else (next(iter(origins)) if origins else "empirical")
+        calibrator = cls.from_records(rows, source=source) if rows else None
         with _CALIBRATOR_CACHE_LOCK:
             _CALIBRATOR_CACHE[cache_key] = calibrator
         return calibrator
-
-    @classmethod
-    def _fit_from_resolved_sqlite(cls, resolved: Path) -> Optional["HonestTrainCalibrator"]:
-        uri = f"file:{resolved.as_posix()}?mode=ro"
-        try:
-            conn = sqlite3.connect(uri, uri=True, timeout=30.0)
-        except sqlite3.Error:
-            return None
-
-        try:
-            total_row = conn.execute("SELECT COUNT(*) FROM historical_lifecycle").fetchone()
-            total_n = int(total_row[0]) if total_row is not None else 0
-            if total_n < MIN_CHRONOLOGICAL_SPLIT_RECORDS:
-                return None
-
-            split_idx = max(1, min(total_n - 1, int(total_n * CHRONOLOGICAL_TRAIN_FRACTION)))
-            recent_offset = max(0, min(split_idx - 1, int(split_idx * 0.75)))
-            recent_limit = split_idx - recent_offset
-
-            global_row = conn.execute(
-                """
-                WITH train_rows AS (
-                    SELECT sold_within_72h
-                    FROM historical_lifecycle
-                    ORDER BY COALESCE(first_seen_at, '') ASC, source_item_id ASC
-                    LIMIT ?
-                )
-                SELECT COUNT(*), COALESCE(SUM(COALESCE(sold_within_72h, 0)), 0)
-                FROM train_rows
-                """,
-                (split_idx,),
-            ).fetchone()
-            train_total = int(global_row[0]) if global_row else 0
-            train_sold = int(global_row[1]) if global_row else 0
-            if train_total <= 0:
-                return None
-            train_global_sr = train_sold / train_total
-
-            recent_row = conn.execute(
-                """
-                WITH recent_rows AS (
-                    SELECT sold_within_72h
-                    FROM historical_lifecycle
-                    ORDER BY COALESCE(first_seen_at, '') ASC, source_item_id ASC
-                    LIMIT ? OFFSET ?
-                )
-                SELECT COUNT(*), COALESCE(SUM(COALESCE(sold_within_72h, 0)), 0)
-                FROM recent_rows
-                """,
-                (recent_limit, recent_offset),
-            ).fetchone()
-            recent_total = int(recent_row[0]) if recent_row else 0
-            recent_sold = int(recent_row[1]) if recent_row else 0
-            recent_global_sr = (recent_sold / recent_total) if recent_total > 0 else train_global_sr
-
-            brand_train_rows = conn.execute(
-                """
-                WITH train_rows AS (
-                    SELECT brand, sold_within_72h
-                    FROM historical_lifecycle
-                    ORDER BY COALESCE(first_seen_at, '') ASC, source_item_id ASC
-                    LIMIT ?
-                )
-                SELECT brand, COUNT(*), COALESCE(SUM(COALESCE(sold_within_72h, 0)), 0)
-                FROM train_rows
-                GROUP BY brand
-                """,
-                (split_idx,),
-            ).fetchall()
-
-            brand_recent_rows = conn.execute(
-                """
-                WITH recent_rows AS (
-                    SELECT brand, sold_within_72h
-                    FROM historical_lifecycle
-                    ORDER BY COALESCE(first_seen_at, '') ASC, source_item_id ASC
-                    LIMIT ? OFFSET ?
-                )
-                SELECT brand, COUNT(*), COALESCE(SUM(COALESCE(sold_within_72h, 0)), 0)
-                FROM recent_rows
-                GROUP BY brand
-                """,
-                (recent_limit, recent_offset),
-            ).fetchall()
-
-            cond_rows = conn.execute(
-                """
-                WITH train_rows AS (
-                    SELECT condition, sold_within_72h
-                    FROM historical_lifecycle
-                    ORDER BY COALESCE(first_seen_at, '') ASC, source_item_id ASC
-                    LIMIT ?
-                )
-                SELECT condition, COUNT(*), COALESCE(SUM(COALESCE(sold_within_72h, 0)), 0)
-                FROM train_rows
-                GROUP BY condition
-                """,
-                (split_idx,),
-            ).fetchall()
-        except sqlite3.Error:
-            return None
-        finally:
-            conn.close()
-
-        train_by_brand: dict[str, list[int]] = {}
-        for raw_brand, cnt, sold in brand_train_rows:
-            norm = normalize_brand_text(str(raw_brand or ""))
-            if not norm:
-                continue
-            acc = train_by_brand.setdefault(norm, [0, 0])
-            acc[0] += int(cnt)
-            acc[1] += int(sold)
-
-        recent_by_brand: dict[str, list[int]] = {}
-        for raw_brand, cnt, sold in brand_recent_rows:
-            norm = normalize_brand_text(str(raw_brand or ""))
-            if not norm:
-                continue
-            acc = recent_by_brand.setdefault(norm, [0, 0])
-            acc[0] += int(cnt)
-            acc[1] += int(sold)
-
-        m_brand = 20.0
-        brand_drift_logit: dict[str, float] = {}
-        for norm_brand, (t_cnt, t_sold) in train_by_brand.items():
-            r_cnt, r_sold = recent_by_brand.get(norm_brand, [0, 0])
-            p_all_train = (t_sold + m_brand * train_global_sr) / (t_cnt + m_brand)
-            p_recent = (r_sold + m_brand * recent_global_sr) / (r_cnt + m_brand)
-            brand_drift_logit[norm_brand] = _logit(p_recent) - _logit(p_all_train)
-
-        cond_counts: dict[str, list[int]] = {}
-        for raw_cond, cnt, sold in cond_rows:
-            norm_cond = str(raw_cond or "unknown").strip().lower()
-            acc = cond_counts.setdefault(norm_cond, [0, 0])
-            acc[0] += int(cnt)
-            acc[1] += int(sold)
-
-        m_cond = 30.0
-        global_train_logit = _logit(train_global_sr)
-        cond_logit: dict[str, float] = {}
-        for cond_key, (c_cnt, c_sold) in cond_counts.items():
-            p_cond = (c_sold + m_cond * train_global_sr) / (c_cnt + m_cond)
-            cond_logit[cond_key] = _logit(p_cond) - global_train_logit
-
-        return cls(
-            train_global_sr=train_global_sr,
-            recent_global_sr=recent_global_sr,
-            brand_drift_logit=brand_drift_logit,
-            cond_logit=cond_logit,
-            train_count=train_total,
-        )
 
 
 class PredictRequest(BaseModel):
@@ -908,37 +1541,53 @@ def _estimate_honest_item_forecast(
         size_adj = 1.01
 
     if calibrator is not None:
-        fair_price_jpy = max(500, int(round(fair_base * cond_mult * size_adj)))
         effective_listed = (
             listed_price_jpy
             if (listed_price_jpy is not None and listed_price_jpy > 0)
-            else fair_price_jpy
+            else max(500, int(round(fair_base * cond_mult * size_adj)))
         )
         baseline_est = baseline.predict_item(brand, category, listed_price_jpy=effective_listed)
+        brand_med = calibrator.get_brand_median_price(
+            brand, fallback=max(1, int(prior_est.expected_price_jpy))
+        )
         lr = max(
             -1.5,
-            min(1.5, math.log(max(1, effective_listed) / max(1, prior_est.expected_price_jpy))),
+            min(1.5, math.log(max(1, effective_listed) / max(1, brand_med))),
         )
-        z = (
-            _logit(baseline_est.sale_prob_72h)
-            + 1.25 * calibrator.get_brand_drift_logit(brand)
+        bct_sr = calibrator.get_hierarchical_bct_sr(brand, condition.value, effective_listed)
+        z_add = (
+            _logit(calibrator.get_brand_recent_sr(brand))
+            + 0.40 * calibrator.get_brand_drift_logit(brand)
             + 0.80 * calibrator.get_condition_logit(condition.value)
-            + (0.38 * (-lr) if lr < 0.0 else (-0.08 - 0.04 * lr))
+            + 0.55 * calibrator.get_price_tier_logit(effective_listed)
         )
-        sale_prob = round(min(0.92, max(0.08, _sigmoid(z))), 6)
-        base_ratio = baseline_est.expected_price_jpy / max(1, effective_listed)
-        if base_ratio >= 0.995:
-            predicted_price = baseline_est.expected_price_jpy
-        else:
-            predicted_price = max(
-                500,
-                int(
-                    round(
-                        baseline_est.expected_price_jpy
-                        * (1.0 + 0.008 * max(-1.0, min(1.0, -lr)))
-                    )
-                ),
-            )
+        z_core = (0.50 * _logit(bct_sr) + 0.50 * z_add) if bct_sr is not None else z_add
+        elasticity = calibrator.get_price_elasticity(brand)
+        price_resid = max(-0.15, min(0.15, 0.12 * elasticity * lr))
+        z = (
+            z_core
+            + 0.35 * calibrator.get_size_logit(brand, size)
+            + 0.25 * calibrator.get_category_logit(category, title)
+            + 0.65 * calibrator.get_nlp_token_logit(brand, title)
+            + price_resid
+        )
+        sale_prob = round(min(0.90, max(0.08, _sigmoid(z))), 6)
+
+        p50_delta = max(-0.7, min(0.7, z / max(0.25, abs(elasticity))))
+        implied_p50_jpy = max(500, int(round(brand_med * math.exp(p50_delta))))
+        fair_price_jpy = max(
+            500, int(round(0.65 * fair_base * cond_mult * size_adj + 0.35 * implied_p50_jpy))
+        )
+        clearing_ratio = calibrator.get_clearing_ratio(brand)
+        predicted_price = max(
+            500,
+            int(
+                round(
+                    0.50 * baseline_est.expected_price_jpy
+                    + 0.50 * (effective_listed * clearing_ratio)
+                )
+            ),
+        )
         return PredictResponse(
             fair_price_jpy=fair_price_jpy,
             predicted_price_jpy=predicted_price,
@@ -997,6 +1646,32 @@ def _estimate_honest_item_forecast(
     sale_prob = round(min(0.76, max(0.14, sale_prob)), 6)
     return PredictResponse(
         fair_price_jpy=fair_price_jpy,
+        predicted_price_jpy=predicted_price,
+        sale_prob_72h=sale_prob,
+        sells_fast=sale_prob >= 0.50,
+        baseline_sale_prob_72h=baseline_est.sale_prob_72h,
+        baseline_price_jpy=baseline_est.expected_price_jpy,
+    )
+
+
+def _estimate_tabular_item_forecast(
+    brand: str,
+    category: str,
+    condition: ItemCondition,
+    listed_price_jpy: Optional[int],
+    priors: PublicFeaturePriors,
+    baseline: PublicBaseline,
+) -> PredictResponse:
+    """Estimate item forecast using ONLY anonymized public_feature_priors (zero NLP/tokens)."""
+    sale_prob, predicted_price = priors.predict_item_tabular(
+        brand=brand,
+        condition=condition,
+        listed_price_jpy=listed_price_jpy,
+    )
+    baseline_est = baseline.predict_item(brand, category, listed_price_jpy=listed_price_jpy)
+    fair_price = max(500, int(round(predicted_price)))
+    return PredictResponse(
+        fair_price_jpy=fair_price,
         predicted_price_jpy=predicted_price,
         sale_prob_72h=sale_prob,
         sells_fast=sale_prob >= 0.50,
@@ -1075,6 +1750,33 @@ async def _forecast_for_copycat(
     ]
 
 
+async def _forecast_for_jitter_copycat(
+    challenge: ForecastChallenge,
+    copy_from_url: Optional[str],
+    baseline: PublicBaseline,
+    jitter_eps: float = 1e-4,
+) -> list[ItemForecast]:
+    """Copy peer forecasts and inject deterministic +-1e-4 jitter to test Gate 2c."""
+    base_forecasts = await _forecast_for_copycat(
+        challenge, copy_from_url=copy_from_url, baseline=baseline
+    )
+    jittered: list[ItemForecast] = []
+    for item in base_forecasts:
+        digest = hashlib.sha256(f"{challenge.cohort_id}|{item.item_id}".encode("utf-8")).digest()
+        sign = 1.0 if (digest[0] & 1) == 0 else -1.0
+        candidate = item.sale_prob_72h + sign * jitter_eps
+        if candidate > 1.0 or candidate < 0.0:
+            candidate = item.sale_prob_72h - sign * jitter_eps
+        jittered.append(
+            ItemForecast(
+                item_id=item.item_id,
+                sale_prob_72h=round(min(1.0, max(0.0, candidate)), 6),
+                predicted_price_jpy=item.predicted_price_jpy,
+            )
+        )
+    return jittered
+
+
 async def compute_v2_forecasts(
     challenge: ForecastChallenge,
     mode: MinerMode,
@@ -1082,6 +1784,7 @@ async def compute_v2_forecasts(
     client: Optional[MercariClient] = None,
     copy_from_url: Optional[str] = None,
     calibrator: Optional[HonestTrainCalibrator] = None,
+    priors: Optional[PublicFeaturePriors] = None,
 ) -> list[ItemForecast]:
     """Compute V2 72-hour item forecasts according to the canonical miner mode."""
     v2_mode = _canonical_v2_mode(mode)
@@ -1104,6 +1807,29 @@ async def compute_v2_forecasts(
 
     if v2_mode == MinerMode.COPYCAT:
         return await _forecast_for_copycat(challenge, copy_from_url=copy_from_url, baseline=baseline)
+
+    if v2_mode == MinerMode.JITTER_COPYCAT:
+        return await _forecast_for_jitter_copycat(
+            challenge, copy_from_url=copy_from_url, baseline=baseline
+        )
+
+    if v2_mode == MinerMode.TABULAR:
+        active_priors = priors if priors is not None else load_public_feature_priors()
+        tabular_forecasts: list[ItemForecast] = []
+        for item in challenge.items:
+            prob, price = active_priors.predict_item_tabular(
+                brand=item.brand,
+                condition=item.condition,
+                listed_price_jpy=item.listed_price_jpy,
+            )
+            tabular_forecasts.append(
+                ItemForecast(
+                    item_id=item.item_id,
+                    sale_prob_72h=prob,
+                    predicted_price_jpy=price,
+                )
+            )
+        return tabular_forecasts
 
     comparables = (
         await _gather_comparables_for_items(challenge.items, client)
@@ -1178,6 +1904,10 @@ def create_app(
     copy_from_url: Optional[str] = None,
     wallet: Optional[Any] = None,
     db_path: Optional[str | Path] = "data/cohorts.db",
+    priors_path: Optional[str | Path] = None,
+    calibration_path: Optional[str | Path] = None,
+    priors: Optional[PublicFeaturePriors] = None,
+    calibrator: Optional[HonestTrainCalibrator] = None,
 ) -> FastAPI:
     """Create the FastAPI miner application (V1 /query + V2 /commit, /reveal, /predict)."""
     client = MercariClient(offline_mode=offline_mode)
@@ -1187,7 +1917,28 @@ def create_app(
         else (bt.http_auth.InMemoryNonceStore() if require_auth else None)
     )
     loaded_baseline = baseline if baseline is not None else load_public_baseline(baseline_path)
-    calibrator = HonestTrainCalibrator.from_sqlite(db_path) if db_path is not None else None
+
+    is_default_db = db_path is not None and Path(db_path).resolve() == _DEFAULT_DB_PATH.resolve()
+    active_calibrator = calibrator
+    if active_calibrator is None:
+        if calibration_path is not None:
+            active_calibrator = HonestTrainCalibrator.from_json(calibration_path)
+        elif is_default_db and _DEFAULT_CALIBRATION_PATH.exists():
+            active_calibrator = HonestTrainCalibrator.from_json(_DEFAULT_CALIBRATION_PATH)
+        if active_calibrator is None and db_path is not None:
+            active_calibrator = HonestTrainCalibrator.from_sqlite(db_path)
+
+    active_priors = priors
+    if active_priors is None:
+        if priors_path is not None:
+            active_priors = load_public_feature_priors(priors_path)
+        elif is_default_db and _DEFAULT_PRIORS_PATH.exists():
+            active_priors = load_public_feature_priors(_DEFAULT_PRIORS_PATH)
+        elif db_path is not None:
+            active_priors = PublicFeaturePriors.from_sqlite(db_path) or default_feature_priors()
+        else:
+            active_priors = load_public_feature_priors(None)
+
     explicit_hotkey = miner_hotkey or self_hotkey_ss58
     default_hotkey = explicit_hotkey or f"miner-{mode.value}-{port}"
 
@@ -1209,7 +1960,8 @@ def create_app(
     app.state.nonce_store = active_nonce_store
     app.state.expected_crypto_type = expected_crypto_type
     app.state.baseline = loaded_baseline
-    app.state.calibrator = calibrator
+    app.state.calibrator = active_calibrator
+    app.state.priors = active_priors
     app.state.explicit_hotkey = explicit_hotkey
     app.state.default_hotkey = default_hotkey
     app.state.miner_hotkey = default_hotkey
@@ -1269,6 +2021,7 @@ def create_app(
             client=app.state.client,
             copy_from_url=app.state.copy_from_url,
             calibrator=app.state.calibrator,
+            priors=app.state.priors,
         )
         commitment_hash = compute_commitment_hash(
             challenge.cohort_id,
@@ -1344,6 +2097,15 @@ def create_app(
     @app.post("/predict", response_model=PredictResponse)
     async def predict(req: PredictRequest) -> PredictResponse:
         listed = req.listed_price_jpy if req.listed_price_jpy is not None else req.price_jpy
+        if _canonical_v2_mode(app.state.mode) == MinerMode.TABULAR:
+            return _estimate_tabular_item_forecast(
+                brand=req.brand,
+                category=req.category,
+                condition=req.condition,
+                listed_price_jpy=listed,
+                priors=app.state.priors,
+                baseline=app.state.baseline,
+            )
         calibrator: Optional[HonestTrainCalibrator] = getattr(app.state, "calibrator", None)
         if calibrator is not None:
             comparables: list[MercariListing] = []
@@ -1428,7 +2190,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=_parse_miner_mode,
         choices=list(MinerMode),
         default=MinerMode.HONEST,
-        help="Miner behavior mode (honest, baseline, copycat, liar; aliases: weak, random).",
+        help=(
+            "Miner behavior mode (honest, tabular, baseline, copycat, "
+            "jitter_copycat, liar; aliases: weak, random)."
+        ),
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind host.")
     parser.add_argument("--port", type=int, default=8001, help="Bind port.")
@@ -1473,6 +2238,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Optional path to CohortStore SQLite database for HonestTrainCalibrator.",
     )
     parser.add_argument(
+        "--priors-path",
+        default=None,
+        help="Optional path to anonymized PublicFeaturePriors JSON (for tabular mode).",
+    )
+    parser.add_argument(
+        "--calibration-path",
+        default=None,
+        help="Optional path to HonestTrainCalibrator JSON.",
+    )
+    parser.add_argument(
         "--copy-from",
         default=None,
         help="Optional peer miner URL for copycat mode to mirror via /predict.",
@@ -1509,6 +2284,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         copy_from_url=args.copy_from,
         wallet=wallet,
         db_path=args.db_path,
+        priors_path=args.priors_path,
+        calibration_path=args.calibration_path,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 

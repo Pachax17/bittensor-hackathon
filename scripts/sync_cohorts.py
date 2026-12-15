@@ -6,9 +6,10 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import statistics
 import sys
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from subnet.baseline import (
     DEFAULT_GLOBAL_MEDIAN_PRICE_JPY,
@@ -16,6 +17,37 @@ from subnet.baseline import (
     default_baseline,
 )
 from subnet.cohort_store import CohortStore, MIN_CHRONOLOGICAL_SPLIT_RECORDS
+from subnet.miner import HonestTrainCalibrator, PublicFeaturePriors
+
+_LEAK_ID_RE = re.compile(r"\bm\d{8,}\b")
+_LEAK_URL_RE = re.compile(r"https?://", re.IGNORECASE)
+
+
+def export_public_feature_priors(
+    train_records: Sequence[Mapping[str, Any]],
+    out_path: Path,
+    source: str = "empirical",
+) -> PublicFeaturePriors:
+    """Export anonymized numeric-only feature priors strictly from the 80% train split."""
+    priors = PublicFeaturePriors.fit_from_records(train_records, source=source)
+    serialized = priors.model_dump_json(indent=2)
+    if _LEAK_ID_RE.search(serialized) or _LEAK_URL_RE.search(serialized):
+        raise ValueError("Privacy check failed: public_feature_priors contains item IDs or URLs.")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(serialized, encoding="utf-8")
+    return priors
+
+
+def export_miner_nlp_calibration(
+    train_records: Sequence[Mapping[str, Any]],
+    out_path: Path,
+    source: str = "empirical",
+) -> Optional[HonestTrainCalibrator]:
+    """Export gitignored NLP + tabular + P50 calibration strictly from the 80% train split."""
+    calibrator = HonestTrainCalibrator.from_records(train_records, source=source)
+    if calibrator is not None:
+        calibrator.save_json(out_path)
+    return calibrator
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -50,6 +82,23 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--stats",
         action="store_true",
         help="Print aggregate CohortStore and PublicBaseline statistics.",
+    )
+    parser.add_argument(
+        "--export-priors",
+        action="store_true",
+        help="Export 80% train-split public_feature_priors.json and miner_nlp_calibration.json.",
+    )
+    parser.add_argument(
+        "--priors-out",
+        type=Path,
+        default=None,
+        help="Output JSON path for anonymized public feature priors (default: alongside --baseline-out).",
+    )
+    parser.add_argument(
+        "--calibration-out",
+        type=Path,
+        default=None,
+        help="Output JSON path for miner NLP calibration (default: alongside --baseline-out).",
     )
     return parser.parse_args(argv)
 
@@ -100,6 +149,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     saved_path = baseline.save_json(args.baseline_out)
     lifecycle_stats = store.get_lifecycle_stats()
 
+    priors_out = args.priors_out or (args.baseline_out.parent / "public_feature_priors.json")
+    calibration_out = args.calibration_out or (args.baseline_out.parent / "miner_nlp_calibration.json")
+
+    exported_priors: Optional[PublicFeaturePriors] = None
+    exported_calibrator: Optional[HonestTrainCalibrator] = None
+    if (args.stats or args.export_priors) and train_records:
+        exported_priors = export_public_feature_priors(
+            train_records,
+            priors_out,
+            source=baseline.source,
+        )
+        exported_calibrator = export_miner_nlp_calibration(
+            train_records,
+            calibration_out,
+            source=baseline.source,
+        )
+
     summary: dict[str, Any] = {
         "db_path": str(args.db_path),
         "baseline_out": str(saved_path),
@@ -110,6 +176,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "holdout_records": len(holdout_records),
         "lifecycle_stats": lifecycle_stats,
     }
+    if exported_priors is not None:
+        summary["priors_out"] = str(priors_out)
+        summary["priors_brands"] = len(exported_priors.brands)
+    if exported_calibrator is not None:
+        summary["calibration_out"] = str(calibration_out)
+        summary["calibration_tokens"] = len(exported_calibrator.nlp_token_log_odds)
     if sync_stats is not None:
         summary["neon_sync"] = sync_stats
 
