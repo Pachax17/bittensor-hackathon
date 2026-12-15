@@ -180,7 +180,7 @@ Endpoints:
    ```bash
    NETUID=722 ./scripts/testnet_setup.sh
    ```
-   *(Automatically transfers `MINER_FUND_TAO=5` TAO if `mekke-miner` has `< 2.0 TAO` free, registers `mekke-miner` with `--no-mev-shield`, checks start eligibility, and optionally starts emissions with `START_SUBNET=1`.)*
+   *(Automatically transfers `MINER_FUND_TAO=5` TAO if `mekke-miner` has `< 2.0 TAO` free, registers `mekke-miner`, checks start eligibility, and optionally starts emissions with `START_SUBNET=1`.)*
 2. **Run a full V2 on-chain Testnet validation round in one command** (`ServeAxon` + `require-auth` + `--discover-metagraph` + `--sign-requests` + `SetWeights` + `rescore.py`):
    ```bash
    NETUID=722 START_MINER=1 ./scripts/testnet_run.sh --once

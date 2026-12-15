@@ -144,8 +144,7 @@ else
     --netuid "$NETUID" \
     --wallet "$WALLET_NAME" \
     --wallet-hotkey "$HOTKEY_NAME" \
-    --network "$NETWORK" \
-    --no-mev-shield
+    --network "$NETWORK"
 fi
 
 # 8. Fund miner coldkey if < 2.0 TAO and register miner if not already registered on NETUID
@@ -167,14 +166,13 @@ else
     --netuid "$NETUID" \
     --wallet "$MINER_WALLET_NAME" \
     --wallet-hotkey "$HOTKEY_NAME" \
-    --network "$NETWORK" \
-    --no-mev-shield
+    --network "$NETWORK"
 fi
 
 # 9. Check subnet start eligibility and optionally start emissions schedule
 $BTCLI_BIN hparams check-start --netuid "$NETUID" --network "$NETWORK" || true
 if [[ "$START_SUBNET" == "1" ]]; then
-  $BTCLI_BIN hparams start --netuid "$NETUID" --wallet "$WALLET_NAME" --network "$NETWORK" --no-mev-shield
+  $BTCLI_BIN hparams start --netuid "$NETUID" --wallet "$WALLET_NAME" --network "$NETWORK"
 fi
 
 echo "Setup complete. Metagraph for NetUID $NETUID:"
