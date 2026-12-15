@@ -673,7 +673,12 @@ import json  # noqa: E402
 
 import subnet.miner as miner_module  # noqa: E402
 from subnet.baseline import PublicBaseline  # noqa: E402
-from subnet.cohort_store import CohortStore, verify_challenge_signature  # noqa: E402
+from subnet.cohort_store import (  # noqa: E402
+    CohortStore,
+    verify_challenge_signature,
+    verify_outcome_signature,
+)
+from subnet.mercari import SpotCheckResult  # noqa: E402
 from subnet.protocol import (  # noqa: E402
     ForecastChallenge,
     ForecastCommitRequest,
@@ -682,8 +687,14 @@ from subnet.protocol import (  # noqa: E402
     ForecastRevealRequest,
     ForecastRevealResponse,
     compute_commitment_hash,
+    compute_outcome_snapshot_hash,
 )
-from subnet.validator import build_forecast_challenge, run_forecast_round  # noqa: E402
+from subnet.scoring import ForecastScoringConfig  # noqa: E402
+from subnet.validator import (  # noqa: E402
+    _select_miner_targets,
+    build_forecast_challenge,
+    run_forecast_round,
+)
 
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
 _V2_CONDITIONS = ["new", "good", "poor", "like_new", "fair"]
@@ -1296,5 +1307,316 @@ async def test_submit_weights_onchain_failure_and_v2_rescore_with_receipt(
     append_jsonl_record(log_path, record)
     assert audit_log_file(log_path) == (1, 2, 0)
     assert rescore_main([str(log_path)]) == 0
+
+
+@pytest.mark.asyncio
+async def test_v2_prospective_lifecycle_signed_outcomes_and_rescore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prospective lifecycle: T0 commit -> T0+72h outcome resolution -> signed hash -> 0 mismatches."""
+    from contextlib import AsyncExitStack
+    from subnet.protocol import ItemOutcome
+
+    db_path = tmp_path / "prospective.db"
+    store = _seed_v2_store(db_path)
+    baseline = PublicBaseline.fit_from_records(
+        store.load_chronological_split(split="train"), source="neon_production"
+    )
+    val_wallet = _make_wallet(tmp_path, "val_prospective")
+
+    modes = [MinerMode.HONEST, MinerMode.TABULAR, MinerMode.BASELINE, MinerMode.LIAR]
+    urls = [f"http://127.0.0.1:{8201 + idx}" for idx in range(len(modes))]
+    wallets = {mode: _make_wallet(tmp_path, f"prosp_{mode.value}") for mode in modes}
+    hotkeys = {mode: wallets[mode].hotkey.ss58_address for mode in modes}
+    miner_hotkeys = {url: hotkeys[mode] for url, mode in zip(urls, modes)}
+
+    apps = {
+        url: create_app(
+            mode=mode,
+            offline_mode=True,
+            baseline=baseline,
+            miner_hotkey=hotkeys[mode],
+            db_path=db_path,
+        )
+        for url, mode in zip(urls, modes)
+    }
+    routes = {url: httpx.ASGITransport(app=app) for url, app in apps.items()}
+    cfg = ForecastScoringConfig.production_v2()
+    t0 = MOCK_ANCHOR_TIMESTAMP
+
+    async with AsyncExitStack() as stack:
+        for app in apps.values():
+            await stack.enter_async_context(app.router.lifespan_context(app))
+        async with (
+            MercariClient(offline_mode=True) as mercari_client,
+            httpx.AsyncClient(transport=_MultiAppASGITransport(routes)) as http_client,
+        ):
+            pending = await run_forecast_round(
+                round_id=0,
+                miner_urls=urls,
+                http_client=http_client,
+                cohort_store=store,
+                baseline=baseline,
+                mercari_client=mercari_client,
+                cohort_size=6,
+                backtest_cohort=False,
+                scoring_config=cfg,
+                offline_mode=True,
+                round_seed=72,
+                wallet=val_wallet,
+                miner_hotkeys=miner_hotkeys,
+                now_ts=t0,
+                horizon_hours=72.0,
+            )
+            assert pending["schema_version"] == "forecast_v2_pending"
+            assert pending["data_origin"] == "prospective_live"
+            assert pending["committed_miners"] == len(modes)
+            cohort_id = str(pending["cohort_id"])
+            stored_cohort = store.get_cohort(cohort_id)
+            assert stored_cohort is not None
+            assert stored_cohort["data_origin"] == "prospective_live"
+            assert stored_cohort["resolved_at"] is None
+            assert len(store.list_commitments(cohort_id)) == len(modes)
+
+            matured_challenge = ForecastChallenge.model_validate_json(stored_cohort["payload_json"])
+            sold_ids = {
+                item.item_id for idx, item in enumerate(matured_challenge.items) if idx % 2 == 0
+            }
+
+            async def _resolved_spot_check(url: str) -> SpotCheckResult:
+                item_id = url.rstrip("/").rsplit("/", 1)[-1]
+                matching = next(it for it in matured_challenge.items if it.item_id == item_id)
+                is_sold = item_id in sold_ids
+                return SpotCheckResult(
+                    item_id=item_id,
+                    url=url,
+                    exists=True,
+                    price_jpy=int(round(matching.listed_price_jpy * 0.95))
+                    if is_sold
+                    else matching.listed_price_jpy,
+                    status=ListingStatus.SOLD if is_sold else ListingStatus.ON_SALE,
+                    title=matching.title,
+                    brand=matching.brand,
+                    category=matching.category,
+                    created_timestamp=t0,
+                )
+
+            monkeypatch.setattr(mercari_client, "spot_check_url", _resolved_spot_check)
+
+            resolved = await run_forecast_round(
+                round_id=1,
+                miner_urls=urls,
+                http_client=http_client,
+                cohort_store=store,
+                baseline=baseline,
+                mercari_client=mercari_client,
+                cohort_size=6,
+                backtest_cohort=False,
+                scoring_config=cfg,
+                offline_mode=True,
+                round_seed=73,
+                wallet=val_wallet,
+                miner_hotkeys=miner_hotkeys,
+                now_ts=t0 + 72 * 3600,
+                horizon_hours=72.0,
+            )
+
+    assert resolved["schema_version"] == "forecast_v2"
+    assert resolved["data_origin"] == "prospective_live"
+    assert resolved["challenge"]["cohort_id"] == cohort_id
+    assert resolved["scoring_config"]["skill_scale"] == pytest.approx(6.25)
+    assert resolved["scoring_config"]["score_exponent"] == pytest.approx(2.0)
+
+    stored_after = store.get_cohort(cohort_id)
+    assert stored_after is not None
+    assert stored_after["resolved_at"] == t0 + 72 * 3600
+
+    outcomes_objs = [
+        ItemOutcome.model_validate(resolved["outcomes"][item_id])
+        for item_id in sorted(resolved["outcomes"])
+    ]
+    assert resolved["outcome_snapshot_hash"] == compute_outcome_snapshot_hash(outcomes_objs)
+    assert resolved["outcome_validator_hotkey"] == val_wallet.hotkey.ss58_address
+    assert verify_outcome_signature(
+        cohort_id=cohort_id,
+        outcome_snapshot_hash=resolved["outcome_snapshot_hash"],
+        validator_hotkey=resolved["outcome_validator_hotkey"],
+        validator_signature=resolved["outcome_validator_signature"],
+    ) is True
+
+    results = resolved["scoring_results"]
+    assert results[hotkeys[MinerMode.BASELINE]]["score"] == 0.0
+    assert (
+        results[hotkeys[MinerMode.BASELINE]]["gate_failure_reason"]
+        == "below_or_equal_public_baseline"
+    )
+    assert results[hotkeys[MinerMode.LIAR]]["score"] == 0.0
+    assert results[hotkeys[MinerMode.LIAR]]["gate_failure_reason"] == "invalid_commitment_hash"
+
+    log_path = tmp_path / "validator-prospective.jsonl"
+    append_jsonl_record(log_path, resolved)
+    assert audit_log_file(log_path) == (1, len(modes), 0)
+    assert rescore_main([str(log_path)]) == 0
+
+
+@pytest.mark.asyncio
+async def test_v21_spearman_validator_agreement(tmp_path: Path) -> None:
+    """Two independent V2.1 validators achieve Spearman rho >= 0.99 and (0, 0) mismatches."""
+    from scripts.validator_agreement import compute_spearman_rho, evaluate_validator_agreement
+
+    assert compute_spearman_rho([0.4, 0.2, 0.0, 0.0], [0.4, 0.2, 0.0, 0.0]) == pytest.approx(1.0)
+    assert compute_spearman_rho([0.1, 0.2, 0.3], [0.3, 0.2, 0.1]) == pytest.approx(-1.0)
+
+    db_path = tmp_path / "cohorts.db"
+    store = _seed_v2_store(db_path, n=120)
+    baseline = PublicBaseline.fit_from_records(
+        store.load_chronological_split(split="train"), source="neon_production"
+    )
+    baseline_path = tmp_path / "public_baseline.json"
+    baseline.save_json(baseline_path)
+    store.close()
+
+    summary = await evaluate_validator_agreement(
+        cohort_size=24,
+        round_seed=42,
+        db_path=db_path,
+        baseline_path=baseline_path,
+    )
+    assert summary["snapshot_hash_a"] == summary["snapshot_hash_b"]
+    assert summary["spearman_rho"] >= 0.99
+    assert (summary["rescore_mismatches_a"], summary["rescore_mismatches_b"]) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_validator_sample_miners_k_parsing_and_deterministic_subset(tmp_path: Path) -> None:
+    """--sample-miners-k parses cleanly and deterministically subsets miners per cohort_id."""
+    args = parse_args(["--v2", "--sample-miners-k", "3"])
+    assert args.v2 is True
+    assert args.sample_miners_k == 3
+
+    urls = [f"http://127.0.0.1:{8301 + idx}" for idx in range(5)]
+    uids = [0, 1, 2, 3, 4]
+    sel_a = _select_miner_targets("backtest-0-42", urls, uids, sample_miners_k=3)
+    sel_b = _select_miner_targets("backtest-0-42", urls, uids, sample_miners_k=3)
+    assert sel_a == sel_b
+    assert len(sel_a[0]) == 3 and len(sel_a[1]) == 3
+
+    db_path = tmp_path / "sample_k.db"
+    store = _seed_v2_store(db_path, n=100)
+    baseline = PublicBaseline.fit_from_records(
+        store.load_chronological_split(split="train"), source="neon_production"
+    )
+    modes = [
+        MinerMode.HONEST,
+        MinerMode.TABULAR,
+        MinerMode.BASELINE,
+        MinerMode.HONEST,
+        MinerMode.LIAR,
+    ]
+    apps = {
+        url: create_app(
+            mode=mode,
+            offline_mode=True,
+            baseline=baseline,
+            miner_hotkey=f"hk-{idx}",
+            db_path=db_path,
+        )
+        for idx, (url, mode) in enumerate(zip(urls, modes))
+    }
+    routes = {url: httpx.ASGITransport(app=app) for url, app in apps.items()}
+
+    async with httpx.AsyncClient(transport=_MultiAppASGITransport(routes)) as http_client:
+        rec_a = await run_forecast_round(
+            round_id=0,
+            miner_urls=urls,
+            miner_uids=uids,
+            http_client=http_client,
+            cohort_store=store,
+            baseline=baseline,
+            cohort_size=12,
+            round_seed=77,
+            sample_miners_k=3,
+        )
+        rec_b = await run_forecast_round(
+            round_id=0,
+            miner_urls=urls,
+            miner_uids=uids,
+            http_client=http_client,
+            cohort_store=store,
+            baseline=baseline,
+            cohort_size=12,
+            round_seed=77,
+            sample_miners_k=3,
+        )
+    assert len(rec_a["miners"]) == 3
+    assert [m["uid"] for m in rec_a["miners"]] == sel_a[1] or [
+        m["miner_url"] for m in rec_a["miners"]
+    ] == [m["miner_url"] for m in rec_b["miners"]]
+    assert {m["miner_url"] for m in rec_a["miners"]} == {m["miner_url"] for m in rec_b["miners"]}
+
+
+@pytest.mark.asyncio
+async def test_v21_gateway_resale_search_limit_100_and_network_status(tmp_path: Path) -> None:
+    """Gateway V2.1: POST /resale/search limit=100 from CohortStore & GET /network/status."""
+    db_path = tmp_path / "undercover.db"
+    store = CohortStore(db_path=db_path)
+    start = datetime(2026, 8, 1, 10, 0, tzinfo=timezone.utc)
+    rows = []
+    for i in range(120):
+        sold = i % 2 == 0
+        listed = 15000 + (i % 5) * 2000
+        first_seen = start + timedelta(hours=4 * i)
+        rows.append(
+            {
+                "source_item_id": f"m7{i:010d}",
+                "brand": "Undercover",
+                "category": "Outerwear",
+                "title": f"Undercover Archive Jacket {i}",
+                "condition": "good",
+                "size": "3",
+                "listed_price_jpy": listed,
+                "sold_within_72h": sold,
+                "clearing_price_jpy": int(round(listed * 0.92)) if sold else listed,
+                "first_seen_at": first_seen.isoformat(),
+                "resolved_at": (first_seen + timedelta(hours=72)).isoformat(),
+                "data_origin": "neon_production",
+            }
+        )
+    assert store.upsert_historical_records(rows) == 120
+    baseline = PublicBaseline.fit_from_records(
+        store.load_chronological_split(split="train"), source="neon_production"
+    )
+    baseline_path = tmp_path / "public_baseline.json"
+    baseline.save_json(baseline_path)
+    store.close()
+
+    app = create_gateway_app(
+        miner_urls=[],
+        offline_mode=True,
+        log_dirs=[tmp_path / "logs"],
+        db_path=db_path,
+        baseline_path=baseline_path,
+    )
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as client:
+            search_resp = await client.post(
+                "/resale/search",
+                json={"brand": "Undercover", "limit": 100},
+            )
+            assert search_resp.status_code == 200, search_resp.text
+            search_data = search_resp.json()
+            assert search_data["source"] == "neon_production"
+            assert len(search_data["listings"]) == 100
+            assert search_data["metrics"]["total_listings"] == 120
+
+            status_resp = await client.get("/network/status")
+            assert status_resp.status_code == 200, status_resp.text
+            status_data = status_resp.json()
+            assert "netuid" in status_data
+            assert status_data["corpus"]["total_records"] == 120
+            assert "latest_testnet_round" in status_data
+            assert "latest_demo_round" in status_data
+
 
 
