@@ -10,8 +10,10 @@ import inspect
 import json
 from pathlib import Path
 import random
+import sys
 import time
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import bittensor as bt
 import httpx
@@ -296,7 +298,16 @@ def discover_miners_from_metagraph(
     exclude_hotkey: Optional[str] = None,
 ) -> list[MinerTarget]:
     """Discover active miners with valid axon endpoints from Bittensor 11.3.11 metagraph."""
-    metagraph = bt.metagraph.fetch(subtensor, netuid)
+    if (
+        inspect.iscoroutinefunction(bt.metagraph.fetch)
+        and hasattr(subtensor, "_call")
+        and hasattr(subtensor, "_client")
+    ):
+        metagraph = subtensor._call(bt.metagraph.fetch(subtensor._client, netuid))
+    else:
+        metagraph = bt.metagraph.fetch(subtensor, netuid)
+        if inspect.isawaitable(metagraph) and hasattr(subtensor, "_call"):
+            metagraph = subtensor._call(metagraph)
     if metagraph is None:
         return []
 
@@ -312,6 +323,82 @@ def discover_miners_from_metagraph(
         url = axon if axon.startswith(("http://", "https://")) else f"http://{axon}"
         targets.append(MinerTarget(uid=int(neuron.uid), hotkey=str(neuron.hotkey), url=url))
     return targets
+
+
+def apply_local_miner_overrides(
+    targets: list[MinerTarget],
+    explicit_miners: list[str],
+) -> list[MinerTarget]:
+    """Override metagraph axon URLs by matching port while preserving on-chain uid and hotkey."""
+    by_port: dict[int, str] = {}
+    for raw_url in explicit_miners:
+        parsed = urlsplit(raw_url.strip())
+        if parsed.port is not None:
+            by_port[parsed.port] = raw_url.strip().rstrip("/")
+    if not by_port:
+        return list(targets)
+    return [
+        MinerTarget(
+            uid=target.uid,
+            hotkey=target.hotkey,
+            url=by_port.get(urlsplit(target.url).port, target.url),
+        )
+        for target in targets
+    ]
+
+
+def _build_onchain_weights_receipt(
+    netuid: int,
+    uids: list[int],
+    weights: list[float],
+    receipt: Any,
+) -> dict[str, Any]:
+    """Serialize an on-chain SetWeights extrinsic receipt for audit JSONL logs."""
+    return {
+        "netuid": int(netuid),
+        "uids": list(uids),
+        "weights": list(weights),
+        "success": bool(getattr(receipt, "success", True)),
+        "extrinsic_id": getattr(receipt, "extrinsic_id", None),
+        "block_hash": getattr(receipt, "block_hash", None),
+        "explorer_url": getattr(receipt, "explorer_url", None),
+    }
+
+
+def _submit_and_record_onchain_weights(
+    record: dict[str, Any],
+    netuid: int,
+    round_miner_urls: list[str],
+    round_label: str,
+    wallet: Optional[Any],
+    subtensor: Optional[Any],
+) -> None:
+    """Publish weights on-chain and embed the receipt directly in the round audit record."""
+    if not round_miner_urls:
+        raise RuntimeError(
+            f"No active miners with served axons discovered on netuid={netuid}; "
+            "start a registered miner with --serve-axon first."
+        )
+    uids = [m["uid"] for m in record["miners"]]
+    receipt = submit_weights_onchain(
+        uids=uids,
+        weights=record["weights"],
+        netuid=netuid,
+        wallet=wallet,
+        subtensor=subtensor,
+    )
+    record["netuid"] = netuid
+    record["onchain_set_weights"] = _build_onchain_weights_receipt(
+        netuid=netuid,
+        uids=uids,
+        weights=record["weights"],
+        receipt=receipt,
+    )
+    print(
+        f"[{round_label}] on-chain SetWeights netuid={netuid} "
+        f"extrinsic_id={record['onchain_set_weights']['extrinsic_id']} "
+        f"receipt={receipt}"
+    )
 
 
 def submit_weights_onchain(
@@ -330,7 +417,12 @@ def submit_weights_onchain(
     )
     active_subtensor = subtensor if subtensor is not None else bt.Subtensor(network=network)
     intent = bt.SetWeights(netuid=netuid, uids=uids, weights=weights)
-    return active_subtensor.execute(intent, wallet=active_wallet)
+    receipt = active_subtensor.execute(intent, wallet=active_wallet)
+    if getattr(receipt, "success", True) is False:
+        if hasattr(receipt, "raise_for_failure"):
+            receipt.raise_for_failure()
+        raise RuntimeError(f"SetWeights failed on netuid={netuid}: {receipt}")
+    return receipt
 
 
 async def run_validation_round(
@@ -1197,6 +1289,8 @@ async def run_validator(args: argparse.Namespace) -> Path:
                     args.netuid,
                     exclude_hotkey=exclude_hotkey,
                 )
+                if getattr(args, "explicit_miners", False) and args.miners:
+                    targets = apply_local_miner_overrides(targets, args.miners)
                 round_miner_urls = [t.url for t in targets]
                 round_miner_uids: Optional[list[int]] = [t.uid for t in targets]
                 round_miner_hotkeys: Optional[dict[str, str]] = {
@@ -1235,25 +1329,21 @@ async def run_validator(args: argparse.Namespace) -> Path:
                         "Refusing to submit --onchain weights from synthetic_simulation data."
                     )
                 if record.get("schema_version") == "forecast_v2":
-                    append_jsonl_record(log_path, record)
                     print(
                         f"[v2 round {round_id}] cohort={record['challenge']['cohort_id']} "
                         f"origin={record['data_origin']} weights={record['weights']} "
                         f"scores={[m['scoring_result']['score'] for m in record['miners']]}"
                     )
-                    if args.onchain and round_miner_urls:
-                        uids = [m["uid"] for m in record["miners"]]
-                        receipt = submit_weights_onchain(
-                            uids=uids,
-                            weights=record["weights"],
+                    if args.onchain:
+                        _submit_and_record_onchain_weights(
+                            record=record,
                             netuid=args.netuid,
+                            round_miner_urls=round_miner_urls,
+                            round_label=f"v2 round {round_id}",
                             wallet=chain_wallet,
                             subtensor=subtensor,
                         )
-                        print(
-                            f"[v2 round {round_id}] on-chain SetWeights netuid={args.netuid} "
-                            f"receipt={receipt}"
-                        )
+                    append_jsonl_record(log_path, record)
                 else:
                     print(
                         f"[v2 round {round_id}] prospective cohort={record.get('cohort_id')} "
@@ -1283,7 +1373,6 @@ async def run_validator(args: argparse.Namespace) -> Path:
                     ema_state=ema_state,
                     ema_alpha=args.ema_alpha,
                 )
-                append_jsonl_record(log_path, record)
 
                 brands_used = [m["request_synapse"]["query_brand"] for m in record["miners"]]
                 print(
@@ -1291,19 +1380,16 @@ async def run_validator(args: argparse.Namespace) -> Path:
                     f"scores={[m['scoring_result']['score'] for m in record['miners']]}"
                 )
 
-                if args.onchain and round_miner_urls:
-                    uids = [m["uid"] for m in record["miners"]]
-                    receipt = submit_weights_onchain(
-                        uids=uids,
-                        weights=record["weights"],
+                if args.onchain:
+                    _submit_and_record_onchain_weights(
+                        record=record,
                         netuid=args.netuid,
+                        round_miner_urls=round_miner_urls,
+                        round_label=f"round {round_id}",
                         wallet=chain_wallet,
                         subtensor=subtensor,
                     )
-                    print(
-                        f"[round {round_id}] on-chain SetWeights netuid={args.netuid} "
-                        f"receipt={receipt}"
-                    )
+                append_jsonl_record(log_path, record)
 
             round_id += 1
             if args.once:
@@ -1407,7 +1493,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default="data/public_baseline.json",
         help="PublicBaseline JSON path (default: data/public_baseline.json).",
     )
-    return parser.parse_args(argv)
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    parsed = parser.parse_args(argv)
+    parsed.explicit_miners = any(a == "--miners" or a.startswith("--miners=") for a in raw_argv)
+    return parsed
 
 
 def main(argv: Optional[list[str]] = None) -> None:

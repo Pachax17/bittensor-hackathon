@@ -3,9 +3,12 @@ set -euo pipefail
 
 # Bittensor Testnet wallet, subnet creation, & registration setup for Mekke Resale Intelligence Subnet.
 # Override any variable via environment, e.g.:
+#   NETUID=722 ./scripts/testnet_setup.sh
 #   CREATE_SUBNET=1 WALLET_NAME=mekke-validator ./scripts/testnet_setup.sh
-#   NETUID=42 WALLET_NAME=mekke-validator MINER_WALLET_NAME=mekke-miner ./scripts/testnet_setup.sh
-#   NETUID=42 START_SUBNET=1 WALLET_NAME=mekke-validator ./scripts/testnet_setup.sh
+#   NETUID=722 START_SUBNET=1 WALLET_NAME=mekke-validator ./scripts/testnet_setup.sh
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
 
 NETWORK="${NETWORK:-test}"
 NETUID="${NETUID:-}"
@@ -14,16 +17,33 @@ START_SUBNET="${START_SUBNET:-0}"
 WALLET_NAME="${WALLET_NAME:-mekke-validator}"
 MINER_WALLET_NAME="${MINER_WALLET_NAME:-mekke-miner}"
 HOTKEY_NAME="${HOTKEY_NAME:-default}"
+MINER_FUND_TAO="${MINER_FUND_TAO:-5}"
+
+if command -v poetry >/dev/null 2>&1; then
+  POETRY_BIN="$(command -v poetry)"
+elif [[ -x "$HOME/.local/bin/poetry" ]]; then
+  POETRY_BIN="$HOME/.local/bin/poetry"
+else
+  POETRY_BIN=""
+fi
 
 if command -v btcli >/dev/null 2>&1; then
   BTCLI_BIN="$(command -v btcli)"
-elif command -v poetry >/dev/null 2>&1; then
-  BTCLI_BIN="poetry run btcli"
-elif [[ -x "$HOME/.local/bin/poetry" ]]; then
-  BTCLI_BIN="$HOME/.local/bin/poetry run btcli"
+  PYTHON_BIN="${POETRY_BIN:+$POETRY_BIN run python}"
+  PYTHON_BIN="${PYTHON_BIN:-python3}"
+elif [[ -n "$POETRY_BIN" ]]; then
+  BTCLI_BIN="$POETRY_BIN run btcli"
+  PYTHON_BIN="$POETRY_BIN run python"
 else
   echo "Error: btcli or poetry not found." >&2
   exit 1
+fi
+
+if [[ -z "$NETUID" && -f "logs/testnet_subnet_created.json" ]]; then
+  NETUID="$($PYTHON_BIN -c 'import json; print(json.load(open("logs/testnet_subnet_created.json")).get("netuid") or "")' 2>/dev/null || true)"
+  if [[ -n "$NETUID" ]]; then
+    echo "Loaded NETUID=$NETUID from logs/testnet_subnet_created.json"
+  fi
 fi
 
 echo "=== Mekke Subnet Testnet Setup ==="
@@ -67,26 +87,98 @@ if [[ -z "$NETUID" ]]; then
   exit 1
 fi
 
-# 6. Register validator and miner on target subnet NETUID
-$BTCLI_BIN subnet register \
-  --netuid "$NETUID" \
-  --wallet "$WALLET_NAME" \
-  --wallet-hotkey "$HOTKEY_NAME" \
-  --network "$NETWORK"
+# 6. Inspect live registration status and balances on NETUID before prompting for coldkey unlocks
+STATE_LINES="$($PYTHON_BIN - "$NETWORK" "$NETUID" "$WALLET_NAME" "$MINER_WALLET_NAME" "$HOTKEY_NAME" <<'PY'
+import sys
+import bittensor as bt
 
-$BTCLI_BIN subnet register \
-  --netuid "$NETUID" \
-  --wallet "$MINER_WALLET_NAME" \
-  --wallet-hotkey "$HOTKEY_NAME" \
-  --network "$NETWORK"
+network, netuid_s, val_name, miner_name, hotkey_name = sys.argv[1:6]
+netuid = int(netuid_s)
+val_w = bt.Wallet(name=val_name, hotkey=hotkey_name)
+miner_w = bt.Wallet(name=miner_name, hotkey=hotkey_name)
+val_ck = val_w.coldkeypub.ss58_address
+val_hk = val_w.hotkey.ss58_address
+miner_ck = miner_w.coldkeypub.ss58_address
+miner_hk = miner_w.hotkey.ss58_address
 
-# 7. Optionally start subnet emissions schedule
-if [[ "$START_SUBNET" == "1" ]]; then
-  $BTCLI_BIN hparams start --netuid "$NETUID" --wallet "$WALLET_NAME" --network "$NETWORK"
+sub = bt.Subtensor(network=network)
+try:
+    mg = sub._call(bt.metagraph.fetch(sub._client, netuid))
+    hotkeys = [n.hotkey for n in mg.neurons] if mg is not None else []
+    val_uid = str(hotkeys.index(val_hk)) if val_hk in hotkeys else ""
+    miner_uid = str(hotkeys.index(miner_hk)) if miner_hk in hotkeys else ""
+    val_bal = sub.read("balance", coldkey_ss58=val_ck).tao
+    miner_bal = sub.read("balance", coldkey_ss58=miner_ck).tao
+    print(f"VAL_CK={val_ck}")
+    print(f"VAL_HK={val_hk}")
+    print(f"VAL_UID={val_uid}")
+    print(f"VAL_BAL={val_bal:.9f}")
+    print(f"MINER_CK={miner_ck}")
+    print(f"MINER_HK={miner_hk}")
+    print(f"MINER_UID={miner_uid}")
+    print(f"MINER_BAL={miner_bal:.9f}")
+finally:
+    sub.close()
+PY
+)"
+
+VAL_UID=""
+MINER_UID=""
+MINER_CK=""
+MINER_BAL="0"
+while IFS='=' read -r k v; do
+  case "$k" in
+    VAL_UID) VAL_UID="$v" ;;
+    MINER_UID) MINER_UID="$v" ;;
+    MINER_CK) MINER_CK="$v" ;;
+    MINER_BAL) MINER_BAL="$v" ;;
+  esac
+done <<< "$STATE_LINES"
+
+# 7. Register validator only if not already registered on NETUID
+if [[ -n "$VAL_UID" ]]; then
+  echo "Validator '$WALLET_NAME/$HOTKEY_NAME' already registered on NetUID $NETUID as UID $VAL_UID (skipping register)."
+else
+  echo "Registering validator '$WALLET_NAME/$HOTKEY_NAME' on NetUID $NETUID..."
+  $BTCLI_BIN subnet register \
+    --netuid "$NETUID" \
+    --wallet "$WALLET_NAME" \
+    --wallet-hotkey "$HOTKEY_NAME" \
+    --network "$NETWORK" \
+    --no-mev-shield
 fi
 
-echo "Setup complete. Next steps:"
-echo "  Start subnet (if not already started):"
-echo "    $BTCLI_BIN hparams start --netuid $NETUID --wallet $WALLET_NAME --network $NETWORK"
-echo "  Inspect metagraph:"
-echo "    $BTCLI_BIN subnet metagraph --netuid $NETUID --network $NETWORK"
+# 8. Fund miner coldkey if < 2.0 TAO and register miner if not already registered on NETUID
+if [[ -n "$MINER_UID" ]]; then
+  echo "Miner '$MINER_WALLET_NAME/$HOTKEY_NAME' already registered on NetUID $NETUID as UID $MINER_UID (skipping transfer/register)."
+else
+  NEEDS_FUND="$($PYTHON_BIN -c "print('1' if float('$MINER_BAL') < 2.0 else '0')")"
+  if [[ "$NEEDS_FUND" == "1" ]]; then
+    echo "Transferring ${MINER_FUND_TAO} TAO from '$WALLET_NAME' to miner coldkey '$MINER_CK' (current balance: ${MINER_BAL} TAO)..."
+    $BTCLI_BIN wallet transfer \
+      --wallet "$WALLET_NAME" \
+      --dest "$MINER_CK" \
+      --amount "$MINER_FUND_TAO" \
+      --network "$NETWORK" \
+      --no-mev-shield
+  fi
+  echo "Registering miner '$MINER_WALLET_NAME/$HOTKEY_NAME' on NetUID $NETUID..."
+  $BTCLI_BIN subnet register \
+    --netuid "$NETUID" \
+    --wallet "$MINER_WALLET_NAME" \
+    --wallet-hotkey "$HOTKEY_NAME" \
+    --network "$NETWORK" \
+    --no-mev-shield
+fi
+
+# 9. Check subnet start eligibility and optionally start emissions schedule
+$BTCLI_BIN hparams check-start --netuid "$NETUID" --network "$NETWORK" || true
+if [[ "$START_SUBNET" == "1" ]]; then
+  $BTCLI_BIN hparams start --netuid "$NETUID" --wallet "$WALLET_NAME" --network "$NETWORK" --no-mev-shield
+fi
+
+echo "Setup complete. Metagraph for NetUID $NETUID:"
+$BTCLI_BIN subnet metagraph --netuid "$NETUID" --network "$NETWORK"
+echo ""
+echo "Next (run V2 on-chain validation + ServeAxon + SetWeights + rescore):"
+echo "  NETUID=$NETUID START_MINER=1 ./scripts/testnet_run.sh --once"

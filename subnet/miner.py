@@ -6,6 +6,7 @@ import argparse
 import asyncio
 from contextlib import asynccontextmanager
 from enum import Enum
+import ipaddress
 import math
 from pathlib import Path
 import secrets
@@ -1369,19 +1370,55 @@ def create_app(
     return app
 
 
+def _resolve_external_ip(explicit_ip: Optional[str], bind_host: str) -> str:
+    """Resolve a public IPv4 address for ServeAxon when bind_host is loopback/private."""
+    if explicit_ip and explicit_ip.strip():
+        return explicit_ip.strip()
+    cleaned_host = bind_host.strip()
+    if cleaned_host.lower() != "localhost":
+        try:
+            addr = ipaddress.ip_address(cleaned_host)
+            if not (addr.is_loopback or addr.is_private or addr.is_unspecified):
+                return str(addr)
+        except ValueError:
+            pass
+    for probe_url in ("https://api.ipify.org", "https://ifconfig.me/ip"):
+        try:
+            resp = httpx.get(probe_url, timeout=3.0)
+            resp.raise_for_status()
+            candidate = resp.text.strip()
+            addr = ipaddress.ip_address(candidate)
+            if addr.version == 4 and not (addr.is_loopback or addr.is_private or addr.is_unspecified):
+                return str(addr)
+        except Exception:  # noqa: BLE001
+            continue
+    return cleaned_host
+
+
 def register_axon(
     wallet: Any,
     netuid: int,
     network: str,
     ip: str,
     port: int,
+    subtensor: Optional[Any] = None,
 ) -> Any:
     """Publish the miner's axon endpoint on-chain using Bittensor v11 ServeAxon."""
-    subtensor = bt.Subtensor(network=network)
-    return subtensor.submit_call(
+    active_subtensor = subtensor if subtensor is not None else bt.Subtensor(network=network)
+    receipt = active_subtensor.execute(
         bt.ServeAxon(netuid=netuid, ip=ip, port=port),
         wallet=wallet,
     )
+    if getattr(receipt, "success", True) is False:
+        if hasattr(receipt, "raise_for_failure"):
+            receipt.raise_for_failure()
+        raise RuntimeError(f"ServeAxon failed on netuid={netuid}: {receipt}")
+    print(
+        f"[axon] Served axon {ip}:{port} on netuid={netuid} (network={network}) "
+        f"extrinsic_id={getattr(receipt, 'extrinsic_id', None)}",
+        flush=True,
+    )
+    return receipt
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -1453,11 +1490,12 @@ def main(argv: Optional[list[str]] = None) -> None:
         wallet = bt.Wallet(name=args.wallet_name, hotkey=args.wallet_hotkey)
         self_hotkey_ss58 = wallet.hotkey.ss58_address
         if args.serve_axon:
+            served_ip = _resolve_external_ip(args.external_ip, args.host)
             register_axon(
                 wallet=wallet,
                 netuid=args.netuid,
                 network=args.network,
-                ip=args.external_ip or args.host,
+                ip=served_ip,
                 port=args.port,
             )
 

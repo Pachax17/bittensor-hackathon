@@ -2,7 +2,7 @@
 
 > **2026 Bittensor Global Hackathon — Track 1 : Build a Subnet**  
 > **Positionnement :** *« Le premier subnet qui prévoit ce qui va se vendre sur le marché de la seconde main (sous 72 h) et à quel prix. »*  
-> **Périmètre MVP :** Mercari Japon | **Checkpoint 2 :** 14 – 22 décembre 2026 | **Soumission finale :** 11 – 12 janvier 2027
+> **Périmètre MVP :** Mercari Japon | **Testnet NetUID :** **`722`** (bloc `8661469`) | **Checkpoint 2 :** 14 – 22 décembre 2026 | **Soumission finale :** 11 – 12 janvier 2027
 
 ---
 
@@ -23,7 +23,7 @@ Tout mineur qui se contente de recopier la baseline publique, de copier un concu
 | Critère du Jury | Pondération | Preuve concrète & Implémentation dans le dépôt |
 | :--- | :---: | :--- |
 | **1. Incentive Mechanism Design** | **30 %** | **Commit-Reveal SHA-256** sur cohortes $T_0$ identiques + **Beat-the-Baseline** (*Brier Skill* 65 % + *Price MAPE Skill* 35 %). *Hard Gates* à **`0.0`** pour absence de commit/reveal, hash invalide, vecteur incomplet, copie (`duplicate_commitment_copy`) ou skill $\le 0$ (`below_or_equal_public_baseline`). Rejeu déterministe à **`0 mismatches`** (`subnet/rescore.py`). |
-| **2. Technical Execution** | **25 %** | Python 3.12 / Poetry, Bittensor SDK **v11** (`>=11.3.11`, `bittensor.http_auth`, `bt.ServeAxon`, `bt.metagraph.fetch`, `bt.SetWeights`), SQLite durable (`CohortStore`), connecteur **Neon Postgres strictement READ-ONLY**, signature de cohorte par hotkey validateur, API FastAPI (`gateway.py` + `dashboard.py`). |
+| **2. Technical Execution** | **25 %** | Python 3.12 / Poetry, Bittensor SDK **v11** (`>=11.3.11`, `bittensor.http_auth`, `bt.ServeAxon`, `bt.metagraph.fetch`, `bt.SetWeights`), subnet enregistré sur Bittensor Testnet (**`NetUID 722`** au bloc `8661469`), SQLite durable (`CohortStore`), connecteur **Neon Postgres strictement READ-ONLY**, signature de cohorte par hotkey validateur, API FastAPI (`gateway.py` + `dashboard.py`). |
 | **3. Market Relevance & Commercial Potential** | **15 %** | Indicateurs actionnables avant vente : **probabilité de vente sous 72 h** (*« Part vite »*) et **prix de clearing attendu** (*« Prix juste »*). Valeur directe pour les acheteurs (**Mekke.co**), marques de mode/luxe (*Resale Retention Rate*, vitesse d'écoulement) et analystes financiers. |
 | **4. Suitability for Bittensor** | **10 %** | La prédiction multimodale et multilingue (japonais : état, coupes, éditions limitées, élasticité prix/vitesse) ne possède pas de solution unique : Bittensor met en concurrence ouverte des modèles hétérogènes (tabulaires, LLM, vision) contre une référence publique transparente. |
 | **5. Scalability & Economic Sustainability** | **10 %** | Le schéma `ForecastItem` / `ItemOutcome` est agnostique à la plateforme (Mercari → Yahoo! Auctions, Vinted, Grailed, Depop ; puis montres, automobile, immobilier via `INDUSTRY_EXPANSION.md`). Modèle économique hybride combinant émissions TAO (**18 % owner / 41 % validators / 41 % miners**) et revenus API B2B externes. |
@@ -131,7 +131,7 @@ bittensor-hackathon/
 | Cohorte de démonstration (`./scripts/demo.sh`) | **200** annonces tirées aléatoirement dans le *holdout* |
 | `./scripts/demo.sh` (3 tirages consécutifs + `--round-seed 42`) | `honest` = **0,120969 / 0,117279 / 0,121934** (et **0,175653** avec `--round-seed 42`, `beat_baseline=True`, poids **1,0**) ; `baseline` = `copycat` = `liar` = **0,0** ; **`0 mismatches`** |
 | Stabilité hors-échantillon (300 cohortes aléatoires de 200 annonces) | `honest` bat la baseline sur **300 / 300 (100,00 %)** des cohortes (score minimal **0,049038**, zéro graine fixe requise en mode Neon) |
-| Suite de tests (`poetry run pytest -v`) | **66 passed** |
+| Suite de tests (`poetry run pytest -v`) | **69 passed** |
 
 *Honnêteté :* l'avantage du mineur `honest` sur la baseline est modeste mais reproductible (signaux de dérive par marque et d'état calibrés sur l'apprentissage) ; le passage de 48 à **200** annonces par cohorte de démonstration élimine la variance d'échantillonnage sur de petits tirages (`300 / 300` victoires hors-échantillon).
 

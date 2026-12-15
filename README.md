@@ -127,7 +127,7 @@ poetry run python scripts/sync_cohorts.py --stats
 poetry run pytest -v
 ```
 
-**66 passed** at the time of writing. All unit, adversary, cohort/baseline, and `ASGITransport` integration tests (including V2 commit-reveal, hotkey-EMA `forecast_v2` rescore, and gateway tests) run hermetically on temporary SQLite databases, without live network access or external database connections.
+**69 passed** at the time of writing. All unit, adversary, cohort/baseline, and `ASGITransport` integration tests (including V2 commit-reveal, hotkey-EMA `forecast_v2` rescore, Testnet `ServeAxon`/metagraph NAT override, and gateway tests) run hermetically on temporary SQLite databases, without live network access or external database connections.
 
 ---
 
@@ -172,30 +172,20 @@ Endpoints:
 
 ---
 
-## Bittensor Testnet Setup & Run
+## Bittensor Testnet Setup & Run (`NetUID = 722`)
 
-`NETUID` must be explicitly provided (no default `NETUID=1`).
+`NETUID` must be explicitly provided (no default `NETUID=1`). Subnet **`NetUID = 722`** is registered on Bittensor Testnet (`test`) at block `8661469`.
 
-1. **Create wallets & optionally create a new Testnet subnet** (after funding `mekke-validator` from the Testnet faucet):
+1. **Register miner (`mekke-miner`) and inspect metagraph on `NetUID 722`** (`mekke-validator` is already registered as creator `UID 0`):
    ```bash
-   CREATE_SUBNET=1 NETWORK=test WALLET_NAME=mekke-validator MINER_WALLET_NAME=mekke-miner ./scripts/testnet_setup.sh
+   NETUID=722 ./scripts/testnet_setup.sh
    ```
-2. **Register validator and miner on your assigned `NETUID`**:
+   *(Automatically transfers `MINER_FUND_TAO=5` TAO if `mekke-miner` has `< 2.0 TAO` free, registers `mekke-miner` with `--no-mev-shield`, checks start eligibility, and optionally starts emissions with `START_SUBNET=1`.)*
+2. **Run a full V2 on-chain Testnet validation round in one command** (`ServeAxon` + `require-auth` + `--discover-metagraph` + `--sign-requests` + `SetWeights` + `rescore.py`):
    ```bash
-   NETWORK=test NETUID=<your_netuid> START_SUBNET=1 WALLET_NAME=mekke-validator MINER_WALLET_NAME=mekke-miner ./scripts/testnet_setup.sh
+   NETUID=722 START_MINER=1 ./scripts/testnet_run.sh --once
    ```
-3. **Start a live authenticated miner and publish its axon on-chain**:
-   ```bash
-   poetry run python -m subnet.miner \
-     --mode honest --live --require-auth --serve-axon \
-     --network test --netuid <your_netuid> \
-     --wallet-name mekke-miner --wallet-hotkey default \
-     --host 0.0.0.0 --port 8001 --external-ip <your_public_ip>
-   ```
-4. **Run the live on-chain validator** (`--live --discover-metagraph --sign-requests`):
-   ```bash
-   NETWORK=test NETUID=<your_netuid> WALLET_NAME=mekke-validator ./scripts/testnet_run.sh
-   ```
+   *(Or run the live authenticated miner and validator in separate terminals: `poetry run python -m subnet.miner --mode honest --live --require-auth --serve-axon --network test --netuid 722 --wallet-name mekke-miner --wallet-hotkey default --host 127.0.0.1 --port 8001` then `NETUID=722 MINER_URLS="http://127.0.0.1:8001" ./scripts/testnet_run.sh --once`.)*
 
 > **Assumed Limits:** (1) If validator cohorts are served from a shared snapshot feed, snapshots carry `snapshot_hash` + `validator_signature` and this centralization is explicitly disclosed; (2) market-manipulation via self-buying is mitigated by randomizing large multi-brand cohorts; (3) full Mercari Japan Terms of Service and direct reseller data partnerships are under active review—until live partner feeds are active, backtest/offline demonstrations clearly report `neon_production` or `synthetic_simulation`.
 
@@ -206,7 +196,8 @@ Endpoints:
 | Parameter | Value |
 | --- | --- |
 | Network | `test` (Bittensor Testnet) |
-| NetUID | `TBD` |
-| Validator Wallet | `mekke-validator` (`TBD`) |
-| Set-Weights Tx / Block | `TBD` |
-| Audit Rescore (`mismatches`) | `0` (verified locally via `subnet.rescore`) |
+| NetUID | `722` (registered at block `8661469`, `state=registered`, `commit_reveal_weights_enabled=True`, `min_allowed_weights=1`) |
+| Validator Coldkey / UID 0 Hotkey | `mekke-validator` (`5HbABCy4JokQaCaGwVGaMNfBMviJkpY2gvaRJw5nWughC8AZ` / `5FhQAUu9hVdf1U8ZyC4S8kYJzWtBvwwBJMwueadhcyPAHyFj`) |
+| Miner Coldkey / Hotkey | `mekke-miner` (`5F1Ad9LAQrtUx4qcyMvbM7QEcLZTr1Rs1ajJ2nKdLNjZLNnp` / `5CMZXvP9UJKKLP6VqvKzyh5jk42bSmEL58rdVnRnnyy9dYQT`) |
+| Set-Weights Tx / Block | Pending first `NETUID=722 START_MINER=1 ./scripts/testnet_run.sh --once` run |
+| Audit Rescore (`mismatches`) | `0` (verified locally via `subnet.rescore`; Testnet log auto-audited at end of `testnet_run.sh`) |

@@ -11,7 +11,7 @@ import pytest
 
 from subnet.gateway import create_gateway_app
 from subnet.mercari import MOCK_ANCHOR_TIMESTAMP, MercariClient, build_mercari_url
-from subnet.miner import MinerMode, create_app
+from subnet.miner import MinerMode, _resolve_external_ip, create_app, register_axon
 from subnet.protocol import (
     ItemCondition,
     ListingStatus,
@@ -22,6 +22,7 @@ from subnet.rescore import audit_log_file, main as rescore_main
 from subnet.validator import (
     MinerTarget,
     append_jsonl_record,
+    apply_local_miner_overrides,
     detect_duplicate_submissions,
     discover_miners_from_metagraph,
     parse_args,
@@ -1078,12 +1079,204 @@ async def test_v2_gateway_predict_baseline_stats_audit_and_dashboard(tmp_path: P
 
 
 def test_validator_parse_args_v2_round_seed() -> None:
-    """Validator CLI parses --v2 and optional --round-seed cleanly."""
+    """Validator CLI parses --v2, optional --round-seed, and explicit --miners flag."""
     default_args = parse_args(["--v2"])
     assert default_args.v2 is True
     assert default_args.round_seed is None
+    assert default_args.explicit_miners is False
 
-    seeded_args = parse_args(["--v2", "--round-seed", "42"])
+    seeded_args = parse_args(["--v2", "--round-seed", "42", "--miners", "http://127.0.0.1:8001"])
     assert seeded_args.v2 is True
     assert seeded_args.round_seed == 42
+    assert seeded_args.explicit_miners is True
+
+
+def test_register_axon_executes_serve_axon_and_resolves_ip() -> None:
+    """register_axon uses subtensor.execute(bt.ServeAxon(...)) and checks receipt success."""
+    assert _resolve_external_ip("203.0.113.5", "127.0.0.1") == "203.0.113.5"
+    assert _resolve_external_ip(None, "203.0.113.8") == "203.0.113.8"
+
+    mock_subtensor = MagicMock()
+    mock_subtensor.execute.return_value = MagicMock(success=True, extrinsic_id="8662500-1")
+    mock_wallet = MagicMock()
+
+    receipt = register_axon(
+        wallet=mock_wallet,
+        netuid=722,
+        network="test",
+        ip="203.0.113.10",
+        port=8001,
+        subtensor=mock_subtensor,
+    )
+    assert receipt.success is True
+    mock_subtensor.execute.assert_called_once()
+    called_intent = mock_subtensor.execute.call_args.args[0]
+    assert isinstance(called_intent, bt.ServeAxon)
+    assert called_intent.netuid == 722
+    assert called_intent.ip == "203.0.113.10"
+    assert called_intent.port == 8001
+    assert mock_subtensor.execute.call_args.kwargs["wallet"] is mock_wallet
+
+    failing_subtensor = MagicMock()
+    failing_subtensor.execute.return_value = MagicMock(success=False, spec=["success"])
+    with pytest.raises(RuntimeError, match="ServeAxon failed"):
+        register_axon(
+            wallet=mock_wallet,
+            netuid=722,
+            network="test",
+            ip="203.0.113.10",
+            port=8001,
+            subtensor=failing_subtensor,
+        )
+
+
+def test_discover_metagraph_async_fetch_and_local_nat_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """discover_miners_from_metagraph awaits bittensor v11 async fetch and overrides ports locally."""
+    import asyncio
+
+    def _neuron(uid: int, hotkey: str, active: bool, axon: str | None) -> bt.MetagraphNeuron:
+        return bt.MetagraphNeuron(
+            uid=uid,
+            hotkey=hotkey,
+            coldkey="ck",
+            active=active,
+            validator_permit=False,
+            last_update=0,
+            block_at_registration=0,
+            rank=0.0,
+            trust=0.0,
+            consensus=0.0,
+            incentive=0.0,
+            dividends=0.0,
+            pruning_score=0.0,
+            emission=bt.Balance(0),
+            alpha_stake=bt.Balance(0),
+            tao_stake=bt.Balance(0),
+            total_stake=bt.Balance(0),
+            axon=axon,
+            identity=None,
+            commitment=None,
+        )
+
+    metagraph = bt.Metagraph(
+        netuid=722,
+        mechid=0,
+        name="mekke",
+        symbol="TAO",
+        block=8662500,
+        tempo=360,
+        last_step=8662400,
+        blocks_since_last_step=100,
+        owner_hotkey="val_hk",
+        owner_coldkey="val_ck",
+        network_registered_at=8661469,
+        num_uids=2,
+        max_uids=256,
+        price=None,
+        moving_price=None,
+        identity=None,
+        neurons=[
+            _neuron(0, "val_hk", True, None),
+            _neuron(1, "miner_hk", True, "203.0.113.10:8001"),
+        ],
+        commitments={},
+        unregistered_commitments={},
+        raw={},
+    )
+
+    async def _async_fetch(client: object, netuid: int) -> bt.Metagraph:
+        assert client == "fake_client"
+        assert netuid == 722
+        return metagraph
+
+    class _SyncFacade:
+        _client = "fake_client"
+
+        def _call(self, coro: object) -> bt.Metagraph:
+            return asyncio.run(coro)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bt.metagraph, "fetch", _async_fetch)
+    targets = discover_miners_from_metagraph(_SyncFacade(), netuid=722, exclude_hotkey="val_hk")
+    assert targets == [MinerTarget(uid=1, hotkey="miner_hk", url="http://203.0.113.10:8001")]
+
+    overridden = apply_local_miner_overrides(targets, ["http://127.0.0.1:8001"])
+    assert overridden == [MinerTarget(uid=1, hotkey="miner_hk", url="http://127.0.0.1:8001")]
+
+
+@pytest.mark.asyncio
+async def test_submit_weights_onchain_failure_and_v2_rescore_with_receipt(
+    tmp_path: Path,
+) -> None:
+    """submit_weights_onchain fails loudly on error and onchain_set_weights preserves 0 mismatches."""
+    failing_subtensor = MagicMock()
+    failing_subtensor.execute.return_value = MagicMock(success=False, spec=["success"])
+    with pytest.raises(RuntimeError, match="SetWeights failed"):
+        submit_weights_onchain(
+            uids=[1],
+            weights=[1.0],
+            netuid=722,
+            wallet=MagicMock(),
+            subtensor=failing_subtensor,
+        )
+
+    db_path = tmp_path / "cohorts.db"
+    store = _seed_v2_store(db_path)
+    baseline = PublicBaseline.fit_from_records(
+        store.load_chronological_split(split="train"), source="neon_production"
+    )
+    baseline_path = tmp_path / "public_baseline.json"
+    baseline.save_json(baseline_path)
+
+    empty_db = tmp_path / "empty_miner.db"
+    apps = {
+        "http://127.0.0.1:8001": create_app(
+            mode=MinerMode.HONEST,
+            offline_mode=True,
+            miner_hotkey="5HonestHK",
+            baseline_path=baseline_path,
+            db_path=db_path,
+        ),
+        "http://127.0.0.1:8002": create_app(
+            mode=MinerMode.BASELINE,
+            offline_mode=True,
+            miner_hotkey="5BaseHK",
+            baseline_path=baseline_path,
+            db_path=empty_db,
+        ),
+    }
+    routes = {url: httpx.ASGITransport(app=app) for url, app in apps.items()}
+    router = _MultiAppASGITransport(routes)
+
+    async with httpx.AsyncClient(transport=router) as http_client:
+        record = await run_forecast_round(
+            round_id=0,
+            miner_urls=list(apps.keys()),
+            http_client=http_client,
+            cohort_store=store,
+            baseline=baseline,
+            cohort_size=20,
+            round_seed=722,
+            miner_uids=[1, 2],
+            miner_hotkeys={
+                "http://127.0.0.1:8001": "5HonestHK",
+                "http://127.0.0.1:8002": "5BaseHK",
+            },
+        )
+    record["netuid"] = 722
+    record["onchain_set_weights"] = {
+        "netuid": 722,
+        "uids": [1, 2],
+        "weights": record["weights"],
+        "success": True,
+        "extrinsic_id": "8662510-2",
+        "block_hash": "0xdeadbeef",
+        "explorer_url": None,
+    }
+    log_path = tmp_path / "validator-onchain-722.jsonl"
+    append_jsonl_record(log_path, record)
+    assert audit_log_file(log_path) == (1, 2, 0)
+    assert rescore_main([str(log_path)]) == 0
+
 
