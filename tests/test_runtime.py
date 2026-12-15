@@ -1122,14 +1122,17 @@ def test_validator_parse_args_v2_round_seed() -> None:
     assert seeded_args.explicit_miners is True
 
 
-def test_register_axon_executes_serve_axon_and_resolves_ip() -> None:
-    """register_axon uses subtensor.execute(bt.ServeAxon(...)) and checks receipt success."""
+def test_register_axon_executes_serve_axon_and_resolves_ip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """register_axon uses subtensor.execute(bt.ServeAxon(...)) and handles ServingRateLimit cleanly."""
     assert _resolve_external_ip("203.0.113.5", "127.0.0.1") == "203.0.113.5"
     assert _resolve_external_ip(None, "203.0.113.8") == "203.0.113.8"
 
     mock_subtensor = MagicMock()
     mock_subtensor.execute.return_value = MagicMock(success=True, extrinsic_id="8662500-1")
     mock_wallet = MagicMock()
+    mock_wallet.hotkey.ss58_address = "5MinerHK"
 
     receipt = register_axon(
         wallet=mock_wallet,
@@ -1159,6 +1162,27 @@ def test_register_axon_executes_serve_axon_and_resolves_ip() -> None:
             port=8001,
             subtensor=failing_subtensor,
         )
+
+    rate_limited_receipt = MagicMock(
+        success=False,
+        message="",
+        error=RuntimeError("An axon or prometheus serving exceeded the rate limit for a registered neuron."),
+    )
+    rate_limited_subtensor = MagicMock()
+    rate_limited_subtensor.execute.return_value = rate_limited_receipt
+    matching_mg = MagicMock(
+        neurons=[MagicMock(hotkey="5MinerHK", axon="203.0.113.10:8001")]
+    )
+    monkeypatch.setattr(bt.metagraph, "fetch", lambda subtensor, netuid: matching_mg)
+    ok_receipt = register_axon(
+        wallet=mock_wallet,
+        netuid=722,
+        network="test",
+        ip="203.0.113.10",
+        port=8001,
+        subtensor=rate_limited_subtensor,
+    )
+    assert ok_receipt is rate_limited_receipt
 
 
 def test_discover_metagraph_async_fetch_and_local_nat_overrides(

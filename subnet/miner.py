@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from enum import Enum
 import hashlib
+import inspect
 import ipaddress
 import json
 import math
@@ -2157,6 +2158,45 @@ def _resolve_external_ip(explicit_ip: Optional[str], bind_host: str) -> str:
     return cleaned_host
 
 
+def _fetch_metagraph(subtensor: Any, netuid: int) -> Any:
+    """Fetch metagraph synchronously across Bittensor v11 sync/async client variants."""
+    if (
+        inspect.iscoroutinefunction(bt.metagraph.fetch)
+        and hasattr(subtensor, "_call")
+        and hasattr(subtensor, "_client")
+    ):
+        return subtensor._call(bt.metagraph.fetch(subtensor._client, netuid))
+    metagraph = bt.metagraph.fetch(subtensor, netuid)
+    if inspect.isawaitable(metagraph) and hasattr(subtensor, "_call"):
+        return subtensor._call(metagraph)
+    return metagraph
+
+
+def _is_axon_already_served(
+    subtensor: Any,
+    netuid: int,
+    hotkey_ss58: str,
+    ip: str,
+    port: int,
+) -> bool:
+    """Return True if hotkey already serves ip:port on the live netuid metagraph."""
+    if not hotkey_ss58:
+        return False
+    try:
+        metagraph = _fetch_metagraph(subtensor, netuid)
+    except Exception:  # noqa: BLE001
+        return False
+    if metagraph is None:
+        return False
+    expected = {f"{ip}:{port}", f"http://{ip}:{port}", f"https://{ip}:{port}"}
+    for neuron in getattr(metagraph, "neurons", []):
+        if str(getattr(neuron, "hotkey", "") or "").strip() == hotkey_ss58:
+            served = str(getattr(neuron, "axon", "") or "").strip().rstrip("/")
+            if served in expected:
+                return True
+    return False
+
+
 def register_axon(
     wallet: Any,
     netuid: int,
@@ -2172,6 +2212,17 @@ def register_axon(
         wallet=wallet,
     )
     if getattr(receipt, "success", True) is False:
+        err_text = f"{getattr(receipt, 'message', '')} {getattr(receipt, 'error', '')}".lower()
+        if "exceeded the rate limit" in err_text or "servingratelimit" in err_text:
+            hotkey_obj = getattr(wallet, "hotkey", None)
+            hotkey_ss58 = str(getattr(hotkey_obj, "ss58_address", "") or "").strip()
+            if _is_axon_already_served(active_subtensor, netuid, hotkey_ss58, ip, port):
+                print(
+                    f"[axon] Axon {ip}:{port} already served on netuid={netuid} "
+                    "(serving_rate_limit active; continuing)",
+                    flush=True,
+                )
+                return receipt
         if hasattr(receipt, "raise_for_failure"):
             receipt.raise_for_failure()
         raise RuntimeError(f"ServeAxon failed on netuid={netuid}: {receipt}")
